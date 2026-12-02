@@ -2,7 +2,8 @@ name: "Detect deploy target"
 description: >-
   Determines how a project deploys (upsun | azure-container-apps |
   vm-docker-compose | other) and, from that, what SBOMs to collect. Explicit
-  DEPLOY_TARGET always wins; otherwise inferred by precedence. An Upsun
+  DEPLOY_TARGET always wins; otherwise it's inferred from which of our deploy
+  workflows the project calls, then from its config files. An Upsun
   config (.upsun/, or .platform/ from its Platform.sh days) means a local Dockerfile is dev-only, so no deployed
   image is built/scanned.
 inputs:
@@ -46,6 +47,7 @@ runs:
         dir="$PROJECT_DIR"
         has(){ [ -e "$dir/$1" ]; }
         globhas(){ compgen -G "$dir/$1" >/dev/null 2>&1; }
+        calls_workflow(){ grep -qsE "pimcore-github-actions-workflows/\.github/workflows/$1" .github/workflows/*.y*ml; }
 
         sig_upsun=false; sig_dockerbuild=false; sig_compose=false; sig_azure=false
         { has ".upsun/config.yaml" || has ".platform.app.yaml" || [ -d "$dir/.platform" ]; } && sig_upsun=true
@@ -54,6 +56,8 @@ runs:
         [ -d "$dir/.azure" ] && sig_azure=true
 
         if [ -n "$EXPLICIT" ]; then target="$EXPLICIT"
+        elif calls_workflow deploy-to-vm-docker-compose.yml; then target="vm-docker-compose"
+        elif calls_workflow deploy-to-azure-container-apps.yml; then target="azure-container-apps"
         elif $sig_upsun; then target="upsun"
         elif $sig_dockerbuild && $sig_azure; then target="azure-container-apps"
         elif $sig_azure; then target="azure-container-apps"

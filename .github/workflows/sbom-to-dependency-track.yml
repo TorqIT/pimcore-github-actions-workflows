@@ -29,7 +29,7 @@ on:
       ENVIRONMENT:
         required: true
         type: string
-        description: "Deployed environment (production | test | ...); a node in the DT path"
+        description: "Deployed environment (e.g. production): the version of each Dependency-Track project, so each deploy replaces that environment's inventory"
       DEPLOY_TARGET:
         required: false
         type: string
@@ -43,7 +43,7 @@ on:
         required: false
         type: string
         default: ${{ github.sha }}
-        description: "Ref to check out and to use as the DT leaf VERSION (keeps deploy history)"
+        description: "Ref to check out; the commit it resolves to is recorded on each Dependency-Track project"
       PIMCORE_ROOT:
         required: false
         type: string
@@ -87,6 +87,8 @@ jobs:
       target: ${{ steps.detect.outputs.TARGET }}
       build_images: ${{ steps.detect.outputs.BUILD_IMAGES }}
       base: ${{ steps.id.outputs.base }}
+      repo: ${{ steps.id.outputs.repo }}
+      sha: ${{ steps.commit.outputs.sha }}
       dt_enabled: ${{ steps.dt-gate.outputs.enabled }}
     steps:
       - name: Determine whether DT upload is enabled (opt-in by API-key presence)
@@ -133,8 +135,13 @@ jobs:
         env:
           REPO: ${{ inputs.PROJECT_REPOSITORY }}
           CLIENT: ${{ inputs.CLIENT }}
-          ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
-        run: echo "base=${CLIENT}/${REPO##*/}/${ENVIRONMENT}" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "base=${CLIENT}/${REPO##*/}" >> "$GITHUB_OUTPUT"
+          echo "repo=${REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve deployed commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Compute ref slug
         id: slug
@@ -156,10 +163,13 @@ jobs:
         with:
           DT_URL: ${{ inputs.DT_URL }}
           DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ steps.id.outputs.base }}/app-dependencies
-          VERSION: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          PROJECT_PATH: ${{ steps.id.outputs.base }}/${{ steps.id.outputs.repo }}-app-dependencies
+          VERSION: ${{ inputs.ENVIRONMENT }}
           BOM_PATH: sbom-dependencies.cdx.json
-          TAGS: "${{ inputs.CLIENT }},${{ steps.detect.outputs.TARGET }},${{ inputs.ENVIRONMENT }},app-dependencies"
+          TAGS: "${{ inputs.CLIENT }},${{ steps.detect.outputs.TARGET }},app-dependencies"
+          PROPERTIES: |
+            commit-sha=${{ steps.commit.outputs.sha }}
+            deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   images:
     name: Image SBOM -> DT (${{ matrix.ref }})
@@ -209,15 +219,25 @@ jobs:
           SCAN_REF: ${{ matrix.ref }}
           ARTIFACT_SUFFIX: ${{ steps.slug.outputs.slug }}
 
+      - name: Read image digest from SBOM
+        id: digest
+        env:
+          SBOM: sbom-${{ steps.name.outputs.name }}.cdx.json
+        run: echo "digest=$(jq -r '[.metadata.component.properties[]? | select(.name == "aquasecurity:trivy:RepoDigest") | .value][0] // empty' "$SBOM")" >> "$GITHUB_OUTPUT"
+
       - name: Upload image SBOM to DT
         uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
         with:
           DT_URL: ${{ inputs.DT_URL }}
           DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ needs.dependencies.outputs.base }}/images/${{ steps.name.outputs.name }}
-          VERSION: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          PROJECT_PATH: ${{ needs.dependencies.outputs.base }}/${{ needs.dependencies.outputs.repo }}-${{ steps.name.outputs.name }}
+          VERSION: ${{ inputs.ENVIRONMENT }}
           BOM_PATH: sbom-${{ steps.name.outputs.name }}.cdx.json
-          TAGS: "${{ inputs.CLIENT }},${{ needs.dependencies.outputs.target }},${{ inputs.ENVIRONMENT }},image"
+          TAGS: "${{ inputs.CLIENT }},${{ needs.dependencies.outputs.target }},image"
+          PROPERTIES: |
+            commit-sha=${{ needs.dependencies.outputs.sha }}
+            image-digest=${{ steps.digest.outputs.digest }}
+            deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   runtime:
     name: Runtime third-party components -> DT (PHASE 2)
@@ -230,5 +250,5 @@ jobs:
           echo " - resolve floating tags (:latest/:alpine/:2) to a digest/real version"
           echo " - Trivy image SBOM for compose/azure images; register coarse component for"
           echo "   Upsun service types / Azure managed-service SKUs (no pullable image)"
-          echo " - upload under <base>/runtime/<name>; reconcile components claimed by >1 adapter"
+          echo " - upload under <base>/<repo>-<name>; reconcile components claimed by >1 adapter"
           echo "   (e.g. Redis appears in Azure compose but is actually an ACA Container App)"

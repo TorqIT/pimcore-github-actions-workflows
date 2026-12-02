@@ -1,9 +1,9 @@
 name: "Upload SBOM to Dependency-Track"
 description: >-
-  Ensures a nested Dependency-Track project path exists (arbitrary depth, e.g.
-  <client>/<repo>/<env>/<artifact>) and uploads a CycloneDX BOM to the leaf.
-  DRAFT: shape is right; must be dry-run against the live DT instance (needs the
-  API key, which stays a GitHub secret and never enters logs) before we rely on it.
+  Ensures a nested Dependency-Track project path exists (e.g.
+  <client>/<repo>/<repo>-php) and uploads a CycloneDX BOM to its leaf. The leaf's
+  version is the deployed environment, so each upload replaces that environment's
+  inventory; the commit and image behind it are recorded as project properties.
 inputs:
   DT_URL:
     required: false
@@ -12,20 +12,24 @@ inputs:
   DT_API_KEY:
     required: false
     default: ""
-    description: "DT API key (PROJECT_CREATION_UPLOAD + BOM_UPLOAD). If empty, upload is skipped — DT is opt-in per project via the presence of this secret."
+    description: "API key of a team with BOM_UPLOAD, PROJECT_CREATION_UPLOAD, VIEW_PORTFOLIO and PORTFOLIO_MANAGEMENT. If empty, the upload is skipped"
   PROJECT_PATH:
     required: true
-    description: "Slash-separated hierarchy, e.g. 'ECCO/ecco-pimcore/prod/app-dependencies'"
+    description: "Slash-separated hierarchy ending in the leaf, e.g. 'Acme/acme-pimcore/acme-pimcore-php'. Dependency-Track requires names to be unique per version across the whole instance"
   VERSION:
     required: true
-    description: "Version for the LEAF project (commit SHA or release tag) so DT keeps history"
+    description: "Version of the leaf: the deployed environment (e.g. production)"
   BOM_PATH:
     required: true
     description: "Path to the CycloneDX BOM to upload to the leaf"
   TAGS:
     required: false
     default: ""
-    description: "Comma-separated tags applied to the leaf (client,stack,target,environment,artifact-type)"
+    description: "Comma-separated tags that replace the leaf's tags"
+  PROPERTIES:
+    required: false
+    default: ""
+    description: "Newline-separated name=value pairs set on the leaf in the 'deployment' property group, replacing earlier values. Pairs with an empty value are skipped"
 
 runs:
   using: "composite"
@@ -38,50 +42,80 @@ runs:
         VERSION: ${{ inputs.VERSION }}
         BOM_PATH: ${{ inputs.BOM_PATH }}
         TAGS: ${{ inputs.TAGS }}
+        PROPERTIES: ${{ inputs.PROPERTIES }}
       run: |
         set -euo pipefail
-        # DT is opt-in: no key => this project isn't onboarded to DT, so skip (do not fail).
         if [ -z "${DT_API_KEY:-}" ]; then
           echo "::notice::Dependency-Track upload skipped for $PROJECT_PATH (no API key)"
           exit 0
         fi
-        api(){ curl -sS -H "X-Api-Key: $DT_API_KEY" "$@"; }
 
-        # Ensure each segment exists as a project under the previous one; echo leaf UUID.
-        # Intermediate nodes are containers (no BOM, no version); only the leaf is versioned.
-        parent_uuid=""
-        IFS='/' read -ra SEGMENTS <<< "$PROJECT_PATH"
-        n=${#SEGMENTS[@]}
-        for i in "${!SEGMENTS[@]}"; do
-          name="${SEGMENTS[$i]}"
-          is_leaf=false; [ "$i" -eq "$((n-1))" ] && is_leaf=true
-          ver=""; $is_leaf && ver="$VERSION"
+        response=$(mktemp)
+        trap 'rm -f "$response"' EXIT
 
-          # look for an existing project with this name + parent + version
-          existing="$(api "$DT_URL/api/v1/project?name=$(jq -rn --arg s "$name" '$s|@uri')" \
-            | jq -r --arg p "$parent_uuid" --arg v "$ver" \
-                '[.[] | select((.parent.uuid // "") == $p) | select((.version // "") == $v)][0].uuid // empty')"
+        # Prints the HTTP status and leaves the body in $response
+        request() {
+          local method=$1 path=$2
+          shift 2
+          curl -sS -o "$response" -w '%{http_code}' -X "$method" -H "X-Api-Key: $DT_API_KEY" "$@" "$DT_URL/api/v1$path"
+        }
 
-          if [ -n "$existing" ]; then
-            uuid="$existing"
-          else
-            body="$(jq -nc --arg name "$name" --arg ver "$ver" --arg pu "$parent_uuid" \
-              '{name:$name} + (if $ver=="" then {} else {version:$ver} end)
-                          + (if $pu=="" then {} else {parent:{uuid:$pu}} end)')"
-            uuid="$(api -X PUT -H 'Content-Type: application/json' -d "$body" "$DT_URL/api/v1/project" | jq -r '.uuid')"
-            echo "Created DT project '$name' (${uuid})"
+        fail() {
+          echo "::error::Dependency-Track returned HTTP $1 for $2: $(head -c 500 "$response")" >&2
+          exit 1
+        }
+
+        # Prints the body, or fails the step on an HTTP error
+        api() {
+          local status
+          status=$(request "$@")
+          [ "$status" -lt 400 ] || fail "$status" "$1 $2"
+          cat "$response"
+        }
+
+        # Folders above the leaf have no version; only the leaf is versioned by environment
+        parent=""
+        IFS='/' read -ra segments <<< "$PROJECT_PATH"
+        last=$(( ${#segments[@]} - 1 ))
+        for i in "${!segments[@]}"; do
+          name=${segments[$i]}
+          version=""
+          [ "$i" -eq "$last" ] && version=$VERSION
+
+          projects=$(api GET /project --get --data-urlencode "name=$name" --data pageSize=1000)
+          uuid=$(jq -r --arg n "$name" --arg v "$version" \
+            '[.[] | select(.name == $n and (.version // "") == $v)][0].uuid // empty' <<< "$projects")
+
+          if [ -z "$uuid" ]; then
+            body=$(jq -nc --arg n "$name" --arg v "$version" --arg p "$parent" \
+              '{name: $n} + (if $v == "" then {} else {version: $v} end) + (if $p == "" then {} else {parent: {uuid: $p}} end)')
+            uuid=$(api PUT /project -H 'Content-Type: application/json' -d "$body" | jq -r '.uuid')
+            echo "Created Dependency-Track project $name${version:+ @ $version} ($uuid)"
           fi
-          parent_uuid="$uuid"
+          parent=$uuid
         done
-        leaf="$parent_uuid"
+        leaf=$parent
 
-        # tags on the leaf
         if [ -n "$TAGS" ]; then
-          tagjson="$(echo "$TAGS" | jq -Rc 'split(",") | map({name: (.|gsub("^ +| +$";""))})')"
-          api -X PATCH -H 'Content-Type: application/json' \
-            -d "$(jq -nc --argjson t "$tagjson" '{tags:$t}')" "$DT_URL/api/v1/project/$leaf" >/dev/null || true
+          tags=$(jq -Rc 'split(",") | map(gsub("^ +| +$"; "")) | map(select(. != "")) | map({name: .})' <<< "$TAGS")
+          api PATCH "/project/$leaf" -H 'Content-Type: application/json' -d "$(jq -nc --argjson t "$tags" '{tags: $t}')" > /dev/null
         fi
 
-        # upload the BOM to the leaf
-        echo "Uploading $BOM_PATH -> DT project $leaf ($PROJECT_PATH @ $VERSION)"
-        api -X POST "$DT_URL/api/v1/bom" -F "project=$leaf" -F "bom=@${BOM_PATH}" | jq -r '.token // .' || true
+        # POST updates an existing property and returns 404 when there is none yet, which PUT then creates
+        while IFS= read -r pair; do
+          property=${pair%%=*}
+          value=${pair#*=}
+          [ -n "$property" ] && [ -n "$value" ] && [ "$property" != "$pair" ] || continue
+          body=$(jq -nc --arg n "$property" --arg v "$value" \
+            '{groupName: "deployment", propertyName: $n, propertyValue: $v, propertyType: "STRING"}')
+          status=$(request POST "/project/$leaf/property" -H 'Content-Type: application/json' -d "$body")
+          if [ "$status" = 404 ]; then
+            api PUT "/project/$leaf/property" -H 'Content-Type: application/json' -d "$body" > /dev/null
+          elif [ "$status" -ge 400 ]; then
+            fail "$status" "POST /project/$leaf/property"
+          fi
+        done <<< "$PROPERTIES"
+
+        echo "Uploading $BOM_PATH to $PROJECT_PATH @ $VERSION ($leaf)"
+        token=$(api POST /bom -F "project=$leaf" -F "bom=@$BOM_PATH" | jq -r '.token')
+        echo "Dependency-Track is processing the BOM (token $token)"
