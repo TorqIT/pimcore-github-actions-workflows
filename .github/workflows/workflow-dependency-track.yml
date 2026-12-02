@@ -5,7 +5,7 @@
 # Standalone caller (run at deploy time, once deployed image refs are known):
 #   jobs:
 #     sbom:
-#       uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/sbom-to-dependency-track.yml@v7
+#       uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/workflow-dependency-track.yml@v7
 #       permissions:
 #         contents: read
 #         packages: read        # if pulling image SBOM targets from ghcr
@@ -75,7 +75,7 @@ on:
     secrets:
       DT_API_KEY:
         required: false
-        description: "Opt-in: when set, SBOMs are uploaded to DT; when absent, upload is skipped (SBOMs still generated)."
+        description: "Opt-in: when absent, the workflow does nothing"
       TORQ_GITHUB_TOKEN:
         required: false
         description: "For private project checkout / pulling private image SBOM targets"
@@ -85,8 +85,22 @@ on:
         required: false
 
 jobs:
+  enabled:
+    name: Check for Dependency-Track API key
+    runs-on: ubuntu-24.04
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - name: Check for Dependency-Track API key
+        id: check
+        env:
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+        run: echo "enabled=$([ -n "$DT_API_KEY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
   dependencies:
     name: App-dependencies SBOM -> DT
+    needs: enabled
+    if: needs.enabled.outputs.enabled == 'true'
     runs-on: ubuntu-24.04
     outputs:
       target: ${{ steps.detect.outputs.TARGET }}
@@ -94,20 +108,7 @@ jobs:
       base: ${{ steps.id.outputs.base }}
       repo: ${{ steps.id.outputs.repo }}
       sha: ${{ steps.commit.outputs.sha }}
-      dt_enabled: ${{ steps.dt-gate.outputs.enabled }}
     steps:
-      - name: Determine whether DT upload is enabled (opt-in by API-key presence)
-        id: dt-gate
-        env:
-          DT_API_KEY: ${{ secrets.DT_API_KEY }}
-        run: |
-          if [ -n "${DT_API_KEY:-}" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::DEPENDENCY_TRACK_API_KEY not set — generating SBOMs but not uploading to Dependency-Track."
-          fi
-
       - name: Checkout workflow repo (composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -164,7 +165,6 @@ jobs:
           ARTIFACT_SUFFIX: ${{ steps.slug.outputs.slug }}
 
       - name: Upload app-dependencies SBOM to DT
-        if: steps.dt-gate.outputs.enabled == 'true'
         uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
         with:
           DT_URL: ${{ inputs.DT_URL }}
@@ -180,7 +180,7 @@ jobs:
   images:
     name: Image SBOM -> DT (${{ matrix.ref }})
     needs: dependencies
-    if: needs.dependencies.outputs.dt_enabled == 'true' && needs.dependencies.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
+    if: needs.dependencies.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

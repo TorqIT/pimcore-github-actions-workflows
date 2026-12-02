@@ -10,9 +10,8 @@ inputs:
     default: "https://dependency-track.pimcore-na.com"
     description: "Base URL of the Dependency-Track instance"
   DT_API_KEY:
-    required: false
-    default: ""
-    description: "API key of a team with BOM_UPLOAD, PROJECT_CREATION_UPLOAD, VIEW_PORTFOLIO and PORTFOLIO_MANAGEMENT. If empty, the upload is skipped"
+    required: true
+    description: "API key of a team with BOM_UPLOAD, PROJECT_CREATION_UPLOAD, VIEW_PORTFOLIO and PORTFOLIO_MANAGEMENT"
   PROJECT_PATH:
     required: true
     description: "Slash-separated hierarchy ending in the leaf, e.g. 'Acme/acme-pimcore/acme-pimcore-php'. Dependency-Track requires names to be unique per version across the whole instance"
@@ -45,11 +44,6 @@ runs:
         PROPERTIES: ${{ inputs.PROPERTIES }}
       run: |
         set -euo pipefail
-        if [ -z "${DT_API_KEY:-}" ]; then
-          echo "::notice::Dependency-Track upload skipped for $PROJECT_PATH (no API key)"
-          exit 0
-        fi
-
         response=$(mktemp)
         trap 'rm -f "$response"' EXIT
 
