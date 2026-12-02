@@ -101,7 +101,8 @@ runs:
                   # drop infra primitives that aren't vuln-relevant
                   echo "$t" | grep -qE '^(network-storage|storage)' && continue
                   add "$t"
-                done < <(grep -E '^\s*type:\s*[a-z]' "$f" | grep -vE '^\s*#') ;;
+                done < <(grep -E '^\s*type:\s*[a-z]' "$f" | grep -vE '^\s*#')
+              done ;;
             azure-params)
               echo "::notice::azure-params runtime adapter not implemented yet (reads .azure/parameters*.json: ACA app + Redis container-app image)" ;;
            esac
