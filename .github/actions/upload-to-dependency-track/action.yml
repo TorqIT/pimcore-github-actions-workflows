@@ -1,0 +1,87 @@
+name: "Upload SBOM to Dependency-Track"
+description: >-
+  Ensures a nested Dependency-Track project path exists (arbitrary depth, e.g.
+  <client>/<repo>/<env>/<artifact>) and uploads a CycloneDX BOM to the leaf.
+  DRAFT: shape is right; must be dry-run against the live DT instance (needs the
+  API key, which stays a GitHub secret and never enters logs) before we rely on it.
+inputs:
+  DT_URL:
+    required: false
+    default: "https://dependency-track.pimcore-na.com"
+    description: "Base URL of the Dependency-Track instance"
+  DT_API_KEY:
+    required: false
+    default: ""
+    description: "DT API key (PROJECT_CREATION_UPLOAD + BOM_UPLOAD). If empty, upload is skipped — DT is opt-in per project via the presence of this secret."
+  PROJECT_PATH:
+    required: true
+    description: "Slash-separated hierarchy, e.g. 'ECCO/ecco-pimcore/prod/app-dependencies'"
+  VERSION:
+    required: true
+    description: "Version for the LEAF project (commit SHA or release tag) so DT keeps history"
+  BOM_PATH:
+    required: true
+    description: "Path to the CycloneDX BOM to upload to the leaf"
+  TAGS:
+    required: false
+    default: ""
+    description: "Comma-separated tags applied to the leaf (client,stack,target,environment,artifact-type)"
+
+runs:
+  using: "composite"
+  steps:
+    - shell: bash
+      env:
+        DT_URL: ${{ inputs.DT_URL }}
+        DT_API_KEY: ${{ inputs.DT_API_KEY }}
+        PROJECT_PATH: ${{ inputs.PROJECT_PATH }}
+        VERSION: ${{ inputs.VERSION }}
+        BOM_PATH: ${{ inputs.BOM_PATH }}
+        TAGS: ${{ inputs.TAGS }}
+      run: |
+        set -euo pipefail
+        # DT is opt-in: no key => this project isn't onboarded to DT, so skip (do not fail).
+        if [ -z "${DT_API_KEY:-}" ]; then
+          echo "::notice::Dependency-Track upload skipped for $PROJECT_PATH (no API key)"
+          exit 0
+        fi
+        api(){ curl -sS -H "X-Api-Key: $DT_API_KEY" "$@"; }
+
+        # Ensure each segment exists as a project under the previous one; echo leaf UUID.
+        # Intermediate nodes are containers (no BOM, no version); only the leaf is versioned.
+        parent_uuid=""
+        IFS='/' read -ra SEGMENTS <<< "$PROJECT_PATH"
+        n=${#SEGMENTS[@]}
+        for i in "${!SEGMENTS[@]}"; do
+          name="${SEGMENTS[$i]}"
+          is_leaf=false; [ "$i" -eq "$((n-1))" ] && is_leaf=true
+          ver=""; $is_leaf && ver="$VERSION"
+
+          # look for an existing project with this name + parent + version
+          existing="$(api "$DT_URL/api/v1/project?name=$(jq -rn --arg s "$name" '$s|@uri')" \
+            | jq -r --arg p "$parent_uuid" --arg v "$ver" \
+                '[.[] | select((.parent.uuid // "") == $p) | select((.version // "") == $v)][0].uuid // empty')"
+
+          if [ -n "$existing" ]; then
+            uuid="$existing"
+          else
+            body="$(jq -nc --arg name "$name" --arg ver "$ver" --arg pu "$parent_uuid" \
+              '{name:$name} + (if $ver=="" then {} else {version:$ver} end)
+                          + (if $pu=="" then {} else {parent:{uuid:$pu}} end)')"
+            uuid="$(api -X PUT -H 'Content-Type: application/json' -d "$body" "$DT_URL/api/v1/project" | jq -r '.uuid')"
+            echo "Created DT project '$name' (${uuid})"
+          fi
+          parent_uuid="$uuid"
+        done
+        leaf="$parent_uuid"
+
+        # tags on the leaf
+        if [ -n "$TAGS" ]; then
+          tagjson="$(echo "$TAGS" | jq -Rc 'split(",") | map({name: (.|gsub("^ +| +$";""))})')"
+          api -X PATCH -H 'Content-Type: application/json' \
+            -d "$(jq -nc --argjson t "$tagjson" '{tags:$t}')" "$DT_URL/api/v1/project/$leaf" >/dev/null || true
+        fi
+
+        # upload the BOM to the leaf
+        echo "Uploading $BOM_PATH -> DT project $leaf ($PROJECT_PATH @ $VERSION)"
+        api -X POST "$DT_URL/api/v1/bom" -F "project=$leaf" -F "bom=@${BOM_PATH}" | jq -r '.token // .' || true

@@ -1,0 +1,234 @@
+# Generate SBOMs appropriate to how a Pimcore project deploys, and sync them to Dependency-Track.
+# Reusable; works regardless of deploy method, and for projects that do NOT use our deploy workflows.
+# (Shopware inherits this via its fork of this repo.)
+#
+# Standalone caller (run at deploy time, once deployed image refs are known):
+#   jobs:
+#     sbom:
+#       uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/sbom-to-dependency-track.yml@v7
+#       permissions:
+#         contents: read
+#         packages: read        # if pulling image SBOM targets from ghcr
+#       with:
+#         CLIENT: ECCO
+#         ENVIRONMENT: production
+#         # DEPLOY_TARGET: upsun                 # optional; auto-detected if omitted
+#         # IMAGE_REFS: '["ghcr.io/ecco/php:sha-abc","ghcr.io/ecco/supervisord:sha-abc"]'
+#       secrets:
+#         DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
+
+name: SBOM to Dependency-Track
+
+on:
+  workflow_call:
+    inputs:
+      CLIENT:
+        required: true
+        type: string
+        description: "Client name; top level of the DT hierarchy (e.g. ECCO)"
+      ENVIRONMENT:
+        required: true
+        type: string
+        description: "Deployed environment (production | test | ...); a node in the DT path"
+      DEPLOY_TARGET:
+        required: false
+        type: string
+        default: ""
+        description: "Override detection: upsun | azure-container-apps | vm-docker-compose | other"
+      PROJECT_REPOSITORY:
+        required: false
+        type: string
+        default: ${{ github.repository }}
+      PROJECT_REPOSITORY_REF:
+        required: false
+        type: string
+        default: ${{ github.sha }}
+        description: "Ref to check out and to use as the DT leaf VERSION (keeps deploy history)"
+      PIMCORE_ROOT:
+        required: false
+        type: string
+        default: "."
+        description: "Directory holding composer.lock / package-lock.json"
+      IMAGE_REFS:
+        required: false
+        type: string
+        default: "[]"
+        description: "JSON array of DEPLOYED image refs WE build, to SBOM (empty for PaaS targets)"
+      SUBMODULES:
+        required: false
+        type: boolean
+        default: false
+      COLLECT_RUNTIME:
+        required: false
+        type: boolean
+        default: false
+        description: "PHASE 2: also sync runtime third-party deps we run but don't build"
+      DT_URL:
+        required: false
+        type: string
+        default: "https://dependency-track.pimcore-na.com"
+    secrets:
+      DT_API_KEY:
+        required: false
+        description: "Opt-in: when set, SBOMs are uploaded to DT; when absent, upload is skipped (SBOMs still generated)."
+      TORQ_GITHUB_TOKEN:
+        required: false
+        description: "For private project checkout / pulling private image SBOM targets"
+      GITHUB_APP_ID:
+        required: false
+      GITHUB_APP_PRIVATE_KEY:
+        required: false
+
+jobs:
+  dependencies:
+    name: App-dependencies SBOM -> DT
+    runs-on: ubuntu-24.04
+    outputs:
+      target: ${{ steps.detect.outputs.TARGET }}
+      build_images: ${{ steps.detect.outputs.BUILD_IMAGES }}
+      base: ${{ steps.id.outputs.base }}
+      dt_enabled: ${{ steps.dt-gate.outputs.enabled }}
+    steps:
+      - name: Determine whether DT upload is enabled (opt-in by API-key presence)
+        id: dt-gate
+        env:
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+        run: |
+          if [ -n "${DT_API_KEY:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DEPENDENCY_TRACK_API_KEY not set — generating SBOMs but not uploading to Dependency-Track."
+          fi
+
+      - name: Checkout workflow repo (composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/pimcore-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Checkout project
+        uses: ./reusable-workflow/.github/actions/checkout
+        with:
+          PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
+          PROJECT_REPOSITORY_REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          SUBMODULES: ${{ inputs.SUBMODULES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+
+      - name: Detect deploy target
+        id: detect
+        uses: ./reusable-workflow/.github/actions/detect-deploy-target
+        with:
+          PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
+          DEPLOY_TARGET: ${{ inputs.DEPLOY_TARGET }}
+          COLLECT_RUNTIME: ${{ inputs.COLLECT_RUNTIME }}
+
+      - name: Compute DT base path
+        id: id
+        shell: bash
+        env:
+          REPO: ${{ inputs.PROJECT_REPOSITORY }}
+          CLIENT: ${{ inputs.CLIENT }}
+          ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+        run: echo "base=${CLIENT}/${REPO##*/}/${ENVIRONMENT}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute ref slug
+        id: slug
+        env:
+          REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+        run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Generate app-dependencies SBOM
+        uses: ./reusable-workflow/.github/actions/generate-sbom
+        with:
+          NAME: dependencies
+          SCAN_TYPE: fs
+          SCAN_REF: ${{ inputs.PIMCORE_ROOT }}
+          ARTIFACT_SUFFIX: ${{ steps.slug.outputs.slug }}
+
+      - name: Upload app-dependencies SBOM to DT
+        if: steps.dt-gate.outputs.enabled == 'true'
+        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
+        with:
+          DT_URL: ${{ inputs.DT_URL }}
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+          PROJECT_PATH: ${{ steps.id.outputs.base }}/app-dependencies
+          VERSION: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          BOM_PATH: sbom-dependencies.cdx.json
+          TAGS: "${{ inputs.CLIENT }},${{ steps.detect.outputs.TARGET }},${{ inputs.ENVIRONMENT }},app-dependencies"
+
+  images:
+    name: Image SBOM -> DT (${{ matrix.ref }})
+    needs: dependencies
+    if: needs.dependencies.outputs.dt_enabled == 'true' && needs.dependencies.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(inputs.IMAGE_REFS) }}
+    steps:
+      - name: Checkout workflow repo (composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/pimcore-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      # Deployed images we build live in a registry; Trivy pulls the ref to SBOM it.
+      - name: Log in to ghcr (if the ref is on ghcr)
+        if: startsWith(matrix.ref, 'ghcr.io/')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.TORQ_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+      # NOTE: for *.azurecr.io refs, an azure/login + az acr login step is needed here (TODO).
+
+      - name: Derive image name
+        id: name
+        env:
+          REF: ${{ matrix.ref }}
+        run: echo "name=$(echo "$REF" | sed -E 's#.*/##; s/[:@].*//')" >> "$GITHUB_OUTPUT"
+
+      - name: Compute ref slug
+        id: slug
+        env:
+          REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+        run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Generate image SBOM
+        uses: ./reusable-workflow/.github/actions/generate-sbom
+        with:
+          NAME: ${{ steps.name.outputs.name }}
+          SCAN_TYPE: image
+          SCAN_REF: ${{ matrix.ref }}
+          ARTIFACT_SUFFIX: ${{ steps.slug.outputs.slug }}
+
+      - name: Upload image SBOM to DT
+        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
+        with:
+          DT_URL: ${{ inputs.DT_URL }}
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+          PROJECT_PATH: ${{ needs.dependencies.outputs.base }}/images/${{ steps.name.outputs.name }}
+          VERSION: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          BOM_PATH: sbom-${{ steps.name.outputs.name }}.cdx.json
+          TAGS: "${{ inputs.CLIENT }},${{ needs.dependencies.outputs.target }},${{ inputs.ENVIRONMENT }},image"
+
+  runtime:
+    name: Runtime third-party components -> DT (PHASE 2)
+    needs: dependencies
+    if: ${{ inputs.COLLECT_RUNTIME }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "PHASE 2 stub. Consume detect.RUNTIME_COMPONENTS_JSON:"
+          echo " - resolve floating tags (:latest/:alpine/:2) to a digest/real version"
+          echo " - Trivy image SBOM for compose/azure images; register coarse component for"
+          echo "   Upsun service types / Azure managed-service SKUs (no pullable image)"
+          echo " - upload under <base>/runtime/<name>; reconcile components claimed by >1 adapter"
+          echo "   (e.g. Redis appears in Azure compose but is actually an ACA Container App)"
