@@ -58,6 +58,11 @@ on:
         required: false
         type: boolean
         default: false
+      GITHUB_APP_CHECKOUT:
+        required: false
+        type: boolean
+        default: false
+        description: "Whether to use a GitHub App token for checking out the project repository and submodules"
       COLLECT_RUNTIME:
         required: false
         type: boolean
@@ -118,6 +123,7 @@ jobs:
           PROJECT_REPOSITORY_REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
           SUBMODULES: ${{ inputs.SUBMODULES }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
           GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
           GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
 
