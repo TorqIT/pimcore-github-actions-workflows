@@ -140,28 +140,26 @@ runs:
         }
         # Risk of a table row from the assessments of its advisories (see the assess-vulnerabilities action)
         RISK_JQ='
+          def sev_rank: if . == "CRITICAL" then 0 elif . == "HIGH" then 1 elif . == "MEDIUM" then 2 else 3 end;
           def risk($ids): [$ids[] | ($assess[0] // {})[.] // empty] as $r |
             ($r | map(select(.cve))) as $known |
             ($known | map(select(.kev)) | first) as $in_kev |
             ($known | map(select(.epss != null)) | max_by(.epss)) as $top_epss |
             {
               blocking: ($r | any(.blocking)),
+              severity: ($r | map(.severity) | min_by(sev_rank)),
               kev: (if ($known | length) == 0 then "-"
                     elif $in_kev then "[**Yes**](https://www.cisa.gov/known-exploited-vulnerabilities-catalog?search_api_fulltext=\($in_kev.cve))"
                     else "No" end),
               epss: (if $top_epss == null then "-"
                      else "[\($top_epss.epss * 1000 | round / 10)%](https://api.first.org/data/v1/epss?cve=\($top_epss.cve))" end)
             };
-          def marked($severity; $risk): (if $risk.blocking then "❌ " else "⚠️ " end) + $severity;
+          # Only what fails CI is reported: every CRITICAL and HIGH, and a MEDIUM only when the assessment says it fails
+          def shown($severity; $risk): $severity != "MEDIUM" or $risk.blocking;
         '
 
         assessment_file() {
           if jq empty "$1" 2>/dev/null; then echo "$1"; else echo /dev/null; fi
-        }
-
-        # Vulnerabilities that don't fail CI are still listed, so show a scan's details when it has any
-        has_findings() {
-          jq -e 'length > 0' "$1" >/dev/null 2>&1
         }
 
         php_outcome=$(cat ./trivy-results-php/trivy-php-status.txt 2>/dev/null || echo "unknown")
@@ -197,11 +195,6 @@ runs:
           fi
         done
 
-        findings_present=false
-        for assessment in ./scan-results/*-assessment.json ./trivy-results-*/trivy-*-assessment.json; do
-          if has_findings "$assessment"; then findings_present=true; fi
-        done
-
         LOGS_URL="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
         {
@@ -212,9 +205,6 @@ runs:
           if [ "$failure_count" -gt 0 ]; then
             echo "> [!CAUTION]"
             echo "> **$failure_count scan(s) failed** — action required. See below for what to fix."
-          elif [ "$findings_present" = true ]; then
-            echo "> [!TIP]"
-            echo "> All scans passed. The vulnerabilities listed below don't fail CI, but should be fixed when convenient."
           else
             echo "> [!TIP]"
             echo "> All scans passed — no immediate action required."
@@ -250,16 +240,13 @@ runs:
             fi
           fi
 
-          if [ "$failure_count" -gt 0 ] || [ "$findings_present" = true ]; then
+          if [ "$failure_count" -gt 0 ]; then
             echo ""
             echo "---"
             echo ""
             echo "_Refer to the [action logs]($LOGS_URL) for full scan output._"
-            echo ""
-            echo "- ❌ **Fails CI:** any CRITICAL or HIGH, and any MEDIUM that is [actively exploited](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (KEV) or [likely to be exploited](https://www.first.org/epss/) (EPSS above 10%)"
-            echo "- ⚠️ **Doesn't fail CI:** any other MEDIUM"
 
-            if [ "$npm_outcome" = "failure" ] || has_findings ./scan-results/npm-assessment.json; then
+            if [ "$npm_outcome" = "failure" ]; then
               echo ""
               echo "<details>"
               echo "<summary><strong>npm audit</strong></summary>"
@@ -395,9 +382,13 @@ runs:
                        map(select(. != null)) | sort_by(norm(.)) | last)}
                    )) as $dep_fixes |
                   risk(root_advisories($vulns; .key; []) | unique | map(split("/") | last)) as $risk |
+                  # A package flagged only via a dependency gets its own (often lower) severity from npm,
+                  # so show the highest severity of the advisories it inherits
+                  ($risk.severity // (if .value.severity == "moderate" then "MEDIUM" else (.value.severity | ascii_upcase) end)) as $severity |
+                  select(shown($severity; $risk)) |
                   [
                     .key,
-                    marked(if .value.severity == "moderate" then "MEDIUM" else (.value.severity | ascii_upcase) end; $risk),
+                    $severity,
                     ($installed | join(", ")),
                     (if ($fa | type) == "object" and $fa.name != .key then ("via " + $fa.name + "@" + $fa.version)
                      elif $patched != null then $patched
@@ -421,8 +412,7 @@ runs:
                      else "-" end),
                     $risk.kev,
                     $risk.epss
-                  ]] |
-                  sort_by(.[1] | startswith("⚠️")) | .[] |
+                  ]] | .[] |
                   @tsv
                 ' "$json_file" 2>/dev/null || echo "")
                 [ -z "$rows" ] && continue
@@ -470,7 +460,7 @@ runs:
               echo ""
             fi
 
-            if [ "$composer_outcome" = "failure" ] || has_findings ./scan-results/composer-assessment.json; then
+            if [ "$composer_outcome" = "failure" ]; then
               echo ""
               echo "<details>"
               echo "<summary><strong>Composer audit</strong></summary>"
@@ -541,10 +531,11 @@ runs:
                   .value[] |
                   select(.ignored != true and ((.severity // "") | IN("critical", "high", "medium"))) |
                   risk([.advisoryId]) as $risk |
-                  [$pkg, marked(.severity | ascii_upcase; $risk), $current_ver,
+                  (.severity | ascii_upcase) as $severity |
+                  select(shown($severity; $risk)) |
+                  [$pkg, $severity, $current_ver,
                    (fix_for($current_ver; .affectedVersions) // .affectedVersions // ""),
-                   (.advisoryId // "-"), (.link // "-"), (.cve // "-"), $risk.kev, $risk.epss]] |
-                  sort_by(.[1] | startswith("⚠️")) | .[] |
+                   (.advisoryId // "-"), (.link // "-"), (.cve // "-"), $risk.kev, $risk.epss]] | .[] |
                   @tsv
                 ' ./scan-results/composer-audit.json 2>/dev/null || echo "")
                 if [ -n "$rows" ]; then
@@ -564,7 +555,7 @@ runs:
                   echo ""
                   print_composer_ignore_hint "$(head -n 1 <<< "$rows" | awk -F'\t' '{ print ($7 != "-" && $7 != "") ? $7 : $5 }')"
                 else
-                  echo "No CRITICAL, HIGH or MEDIUM advisories found — refer to the [action logs]($LOGS_URL) for lower-severity findings."
+                  echo "No advisories that fail CI found — refer to the [action logs]($LOGS_URL) for lower-severity findings."
                   echo ""
                 fi
               else
@@ -634,7 +625,7 @@ runs:
               name="${trivy_names[$j]}"
               label="${trivy_labels[$j]}"
               t_outcome="${trivy_outcomes[$j]}"
-              if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ] || has_findings "./trivy-results-${name}/trivy-${name}-assessment.json"; then
+              if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ]; then
                 echo ""
                 echo "<details>"
                 echo "<summary><strong>$label</strong></summary>"
@@ -646,13 +637,14 @@ runs:
                   echo "These may contain OS-level package vulnerabilities that require updates (e.g. \`apt update <package>\`) to be added to the Dockerfile."
                   echo ""
                   trivy_json="./trivy-results-${name}/trivy-${name}.json"
+                  trivy_assessment=$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")
                   trivy_failed=true
                   if [ -z "$trivy_ignore_id" ]; then
-                    trivy_ignore_id=$(jq -r '[.Results[]?.Vulnerabilities[]?.VulnerabilityID] | first // empty' "$trivy_json" 2>/dev/null || true)
+                    trivy_ignore_id=$(jq -r '[.[] | select(.blocking) | .id] | first // empty' "$trivy_assessment" 2>/dev/null || true)
                   fi
                   rows=""
                   if jq empty "$trivy_json" 2>/dev/null; then
-                    rows=$(jq -r --slurpfile assess "$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")" "$RISK_JQ"'
+                    rows=$(jq -r --slurpfile assess "$trivy_assessment" "$RISK_JQ"'
                     def norm(v):
                       (v // "" | ascii_downcase | ltrimstr("v")) as $s |
                       ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
@@ -660,7 +652,6 @@ runs:
                     def vcmp(a; b):
                       (norm(a)) as $a | (norm(b)) as $b |
                       ([range(0;6)] | map($a[.] - $b[.]) | map(select(. != 0)) | first) // 0;
-                    def sev_rank: if . == "CRITICAL" then 0 elif . == "HIGH" then 1 elif . == "MEDIUM" then 2 else 3 end;
                     # FixedVersion lists one fix per release line ("5.0.10, 3.0.7, 2.1.5"); the
                     # relevant one is the lowest that is still above the installed version.
                     def min_fix:
@@ -695,9 +686,10 @@ runs:
                                      (if ($ids | length) > 3 then " _+\(($ids | length) - 3) more_" else "" end))
                       }
                     ) |
-                    sort_by((.blocking | not), (.severity | sev_rank), .pkg, .location) |
+                    map(select(shown(.severity; {blocking}))) |
+                    sort_by((.severity | sev_rank), .pkg, .location) |
                     .[] |
-                    [.pkg, marked(.severity; {blocking}), .installed, .fix, .advisories, .kev, .epss, .location] |
+                    [.pkg, .severity, .installed, .fix, .advisories, .kev, .epss, .location] |
                     @tsv
                     ' "$trivy_json" 2>/dev/null || echo "")
                   fi
