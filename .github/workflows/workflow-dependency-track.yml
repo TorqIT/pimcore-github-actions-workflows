@@ -14,6 +14,7 @@
 #         ENVIRONMENT: production
 #         # DEPLOY_TARGET: upsun                 # optional; auto-detected if omitted
 #         # IMAGE_REFS: '["ghcr.io/ecco/php:sha-abc","ghcr.io/ecco/supervisord:sha-abc"]'
+#         # LOCKFILE_NAMES: '{"bundles/studio-extensions/assets": "studio-extensions"}'   # optional
 #       secrets:
 #         DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
 
@@ -48,12 +49,17 @@ on:
         required: false
         type: string
         default: "."
-        description: "Directory holding composer.lock / package-lock.json"
+        description: "Directory holding composer.lock; npm lockfiles are found anywhere under it"
       IMAGE_REFS:
         required: false
         type: string
         default: "[]"
-        description: "JSON array of DEPLOYED image refs WE build, to SBOM (empty for PaaS targets)"
+        description: "JSON array of DEPLOYED image refs WE build, to SBOM (empty for PaaS targets). When set, the php image covers the Composer packages, so composer.lock gets no project of its own"
+      LOCKFILE_NAMES:
+        required: false
+        type: string
+        default: "{}"
+        description: "JSON object naming lockfiles' Dependency-Track projects by folder (relative to PIMCORE_ROOT, '.' for the root), overriding the names from package.json or folder paths"
       SUBMODULES:
         required: false
         type: boolean
@@ -97,8 +103,8 @@ jobs:
           DT_API_KEY: ${{ secrets.DT_API_KEY }}
         run: echo "enabled=$([ -n "$DT_API_KEY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
-  dependencies:
-    name: App-dependencies SBOM -> DT
+  prepare:
+    name: Find what to SBOM
     needs: enabled
     if: needs.enabled.outputs.enabled == 'true'
     runs-on: ubuntu-24.04
@@ -108,6 +114,7 @@ jobs:
       base: ${{ steps.id.outputs.base }}
       repo: ${{ steps.id.outputs.repo }}
       sha: ${{ steps.commit.outputs.sha }}
+      lockfiles: ${{ steps.lockfiles.outputs.LOCKFILES }}
     steps:
       - name: Checkout workflow repo (composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -150,37 +157,91 @@ jobs:
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Compute ref slug
-        id: slug
-        env:
-          REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
-        run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
-
-      - name: Generate app-dependencies SBOM
-        uses: ./reusable-workflow/.github/actions/generate-sbom
+      - name: Find lockfiles
+        id: lockfiles
+        uses: ./reusable-workflow/.github/actions/find-lockfiles
         with:
-          NAME: dependencies
-          SCAN_TYPE: fs
-          SCAN_REF: ${{ inputs.PIMCORE_ROOT }}
-          ARTIFACT_SUFFIX: ${{ steps.slug.outputs.slug }}
+          PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
+          INCLUDE_COMPOSER: ${{ !(steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGE_REFS != '[]') }}
+          NAMES: ${{ inputs.LOCKFILE_NAMES }}
 
-      - name: Upload app-dependencies SBOM to DT
+      # Created here so the parallel jobs below don't race to create the same folders
+      - name: Create the project's folders in DT
         uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
         with:
           DT_URL: ${{ inputs.DT_URL }}
           DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ steps.id.outputs.base }}/${{ steps.id.outputs.repo }}-app-dependencies
+          PROJECT_PATH: ${{ steps.id.outputs.base }}
+
+  lockfiles:
+    name: Lockfile SBOM -> DT (${{ matrix.lockfile.path }})
+    needs: prepare
+    if: needs.prepare.outputs.lockfiles != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: ${{ fromJSON(needs.prepare.outputs.lockfiles) }}
+    steps:
+      - name: Checkout workflow repo (composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/pimcore-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Checkout project
+        uses: ./reusable-workflow/.github/actions/checkout
+        with:
+          PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
+          PROJECT_REPOSITORY_REF: ${{ needs.prepare.outputs.sha }}
+          SUBMODULES: ${{ inputs.SUBMODULES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+
+      - name: Generate lockfile SBOM
+        uses: ./reusable-workflow/.github/actions/generate-sbom
+        with:
+          NAME: ${{ matrix.lockfile.name }}
+          SCAN_TYPE: fs
+          SCAN_REF: ${{ matrix.lockfile.path }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
+
+      # Trivy leaves out development dependencies, so a lockfile with only those has nothing that's deployed
+      - name: Count packages in SBOM
+        id: count
+        env:
+          SBOM: sbom-${{ matrix.lockfile.name }}.cdx.json
+          LOCKFILE: ${{ matrix.lockfile.path }}
+        run: |
+          packages=$(jq '[.components[]? | select(.type == "library")] | length' "$SBOM")
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          if [ "$packages" = 0 ]; then
+            echo "::notice::$LOCKFILE has only development dependencies, so it isn't uploaded"
+          fi
+
+      - name: Upload lockfile SBOM to DT
+        if: steps.count.outputs.packages != '0'
+        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
+        with:
+          DT_URL: ${{ inputs.DT_URL }}
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.lockfile.name }}
           VERSION: ${{ inputs.ENVIRONMENT }}
-          BOM_PATH: sbom-dependencies.cdx.json
-          TAGS: "${{ inputs.CLIENT }},${{ steps.detect.outputs.TARGET }},app-dependencies"
+          BOM_PATH: sbom-${{ matrix.lockfile.name }}.cdx.json
+          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},${{ matrix.lockfile.ecosystem }}"
           PROPERTIES: |
-            commit-sha=${{ steps.commit.outputs.sha }}
+            commit-sha=${{ needs.prepare.outputs.sha }}
+            lockfile=${{ matrix.lockfile.path }}
             deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   images:
     name: Image SBOM -> DT (${{ matrix.ref }})
-    needs: dependencies
-    if: needs.dependencies.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
+    needs: prepare
+    if: needs.prepare.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -211,19 +272,13 @@ jobs:
           REF: ${{ matrix.ref }}
         run: echo "name=$(echo "$REF" | sed -E 's#.*/##; s/[:@].*//')" >> "$GITHUB_OUTPUT"
 
-      - name: Compute ref slug
-        id: slug
-        env:
-          REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
-        run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
-
       - name: Generate image SBOM
         uses: ./reusable-workflow/.github/actions/generate-sbom
         with:
           NAME: ${{ steps.name.outputs.name }}
           SCAN_TYPE: image
           SCAN_REF: ${{ matrix.ref }}
-          ARTIFACT_SUFFIX: ${{ steps.slug.outputs.slug }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
       - name: Read image digest from SBOM
         id: digest
@@ -236,18 +291,18 @@ jobs:
         with:
           DT_URL: ${{ inputs.DT_URL }}
           DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ needs.dependencies.outputs.base }}/${{ needs.dependencies.outputs.repo }}-${{ steps.name.outputs.name }}
+          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ steps.name.outputs.name }}
           VERSION: ${{ inputs.ENVIRONMENT }}
           BOM_PATH: sbom-${{ steps.name.outputs.name }}.cdx.json
-          TAGS: "${{ inputs.CLIENT }},${{ needs.dependencies.outputs.target }},image"
+          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},image"
           PROPERTIES: |
-            commit-sha=${{ needs.dependencies.outputs.sha }}
+            commit-sha=${{ needs.prepare.outputs.sha }}
             image-digest=${{ steps.digest.outputs.digest }}
             deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   runtime:
     name: Runtime third-party components -> DT (PHASE 2)
-    needs: dependencies
+    needs: prepare
     if: ${{ inputs.COLLECT_RUNTIME }}
     runs-on: ubuntu-24.04
     steps:

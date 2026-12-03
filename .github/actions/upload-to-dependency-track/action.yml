@@ -16,11 +16,13 @@ inputs:
     required: true
     description: "Slash-separated hierarchy ending in the leaf, e.g. 'Acme/acme-pimcore/acme-pimcore-php'. Dependency-Track requires names to be unique per version across the whole instance"
   VERSION:
-    required: true
-    description: "Version of the leaf: the deployed environment (e.g. production)"
+    required: false
+    default: ""
+    description: "Version of the leaf: the deployed environment (e.g. production). Leave empty, with no BOM_PATH, to create the path as folders only"
   BOM_PATH:
-    required: true
-    description: "Path to the CycloneDX BOM to upload to the leaf"
+    required: false
+    default: ""
+    description: "Path to the CycloneDX BOM to upload to the leaf. When empty, only the path is created"
   TAGS:
     required: false
     default: ""
@@ -108,8 +110,11 @@ runs:
           elif [ "$status" -ge 400 ]; then
             fail "$status" "POST /project/$leaf/property"
           fi
+          echo "Set deployment/$property = $value"
         done <<< "$PROPERTIES"
 
-        echo "Uploading $BOM_PATH to $PROJECT_PATH @ $VERSION ($leaf)"
-        token=$(api POST /bom -F "project=$leaf" -F "bom=@$BOM_PATH" | jq -r '.token')
-        echo "Dependency-Track is processing the BOM (token $token)"
+        if [ -n "$BOM_PATH" ]; then
+          echo "Uploading $BOM_PATH to $PROJECT_PATH @ $VERSION ($leaf)"
+          token=$(api POST /bom -F "project=$leaf" -F "bom=@$BOM_PATH" | jq -r '.token')
+          echo "Dependency-Track is processing the BOM (token $token)"
+        fi
