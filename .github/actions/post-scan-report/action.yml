@@ -140,12 +140,14 @@ runs:
         }
         # Risk of a table row from the assessments of its advisories (see the assess-vulnerabilities action)
         RISK_JQ='
+          def sev_rank: if . == "CRITICAL" then 0 elif . == "HIGH" then 1 elif . == "MEDIUM" then 2 else 3 end;
           def risk($ids): [$ids[] | ($assess[0] // {})[.] // empty] as $r |
             ($r | map(select(.cve))) as $known |
             ($known | map(select(.kev)) | first) as $in_kev |
             ($known | map(select(.epss != null)) | max_by(.epss)) as $top_epss |
             {
               blocking: ($r | any(.blocking)),
+              severity: ($r | map(.severity) | min_by(sev_rank)),
               kev: (if ($known | length) == 0 then "-"
                     elif $in_kev then "[**Yes**](https://www.cisa.gov/known-exploited-vulnerabilities-catalog?search_api_fulltext=\($in_kev.cve))"
                     else "No" end),
@@ -380,7 +382,9 @@ runs:
                        map(select(. != null)) | sort_by(norm(.)) | last)}
                    )) as $dep_fixes |
                   risk(root_advisories($vulns; .key; []) | unique | map(split("/") | last)) as $risk |
-                  (if .value.severity == "moderate" then "MEDIUM" else (.value.severity | ascii_upcase) end) as $severity |
+                  # A package flagged only via a dependency gets its own (often lower) severity from npm,
+                  # so show the highest severity of the advisories it inherits
+                  ($risk.severity // (if .value.severity == "moderate" then "MEDIUM" else (.value.severity | ascii_upcase) end)) as $severity |
                   select(shown($severity; $risk)) |
                   [
                     .key,
@@ -648,7 +652,6 @@ runs:
                     def vcmp(a; b):
                       (norm(a)) as $a | (norm(b)) as $b |
                       ([range(0;6)] | map($a[.] - $b[.]) | map(select(. != 0)) | first) // 0;
-                    def sev_rank: if . == "CRITICAL" then 0 elif . == "HIGH" then 1 elif . == "MEDIUM" then 2 else 3 end;
                     # FixedVersion lists one fix per release line ("5.0.10, 3.0.7, 2.1.5"); the
                     # relevant one is the lowest that is still above the installed version.
                     def min_fix:
