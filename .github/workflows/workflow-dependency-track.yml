@@ -13,7 +13,8 @@
 #         CLIENT: ECCO
 #         ENVIRONMENT: production
 #         # DEPLOY_TARGET: upsun                 # optional; auto-detected if omitted
-#         # IMAGE_REFS: '["ghcr.io/ecco/php:sha-abc","ghcr.io/ecco/supervisord:sha-abc"]'
+#         # IMAGES: '["ghcr.io/ecco/php:sha-abc","ghcr.io/ecco/supervisord:sha-abc"]'
+#         # COMPOSE_FILES: docker-compose.yaml docker-compose.prod.yaml  # Compose VMs: SBOM every service
 #         # LOCKFILE_APPS: '{"bundles/acme-bundle/mcp": "mcp-server"}'   # optional; see the input
 #       secrets:
 #         DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
@@ -50,16 +51,41 @@ on:
         type: string
         default: "."
         description: "Directory holding composer.lock; npm lockfiles are found anywhere under it"
-      IMAGE_REFS:
+      IMAGES:
         required: false
         type: string
         default: "[]"
-        description: "JSON array of DEPLOYED image refs WE build, to SBOM (empty for PaaS targets). The image named by LOCKFILES_APP already contains the Composer packages, so composer.lock is only scanned without it"
+        description: >-
+          JSON array of deployed images to SBOM, each one an application (empty for PaaS targets): refs, or
+          {name, ref} objects. name defaults to the last part of the ref without its tag. The image named by
+          LOCKFILES_APP already contains the Composer packages, so composer.lock is only scanned without it
+      COMPOSE_FILES:
+        required: false
+        type: string
+        default: ""
+        description: >-
+          Docker Compose files the project deploys with, relative to the repository root and separated by spaces or
+          newlines. Each service with an image is added to IMAGES, named after the service
+      COMPOSE_ENV_FILE:
+        required: false
+        type: string
+        default: ""
+        description: "Env file Compose interpolates COMPOSE_FILES with (e.g. for image tags)"
+      REGISTRY:
+        required: false
+        type: string
+        default: "ghcr.io"
+        description: "Registry to log in to before pulling images whose refs start with it"
+      REGISTRY_USERNAME:
+        required: false
+        type: string
+        default: ""
+        description: "Username for REGISTRY; defaults to the actor, for ghcr.io"
       LOCKFILES_APP:
         required: false
         type: string
         default: "php"
-        description: "Application the lockfiles belong to, since it serves the compiled frontends. When it's one of IMAGE_REFS (by the last part of its ref, without the tag), they're merged into that image's SBOM; otherwise they make up an application of that name on their own, e.g. on Upsun"
+        description: "Application the lockfiles belong to, since it serves the compiled frontends. When it's one of IMAGES (by name), they're merged into that image's SBOM; otherwise they make up an application of that name on their own, e.g. on Upsun"
       LOCKFILE_APPS:
         required: false
         type: string
@@ -90,6 +116,9 @@ on:
       TORQ_GITHUB_TOKEN:
         required: false
         description: "For private project checkout / pulling private image SBOM targets"
+      REGISTRY_PASSWORD:
+        required: false
+        description: "Password for REGISTRY; defaults to TORQ_GITHUB_TOKEN or the GitHub token, for ghcr.io"
       GITHUB_APP_ID:
         required: false
       GITHUB_APP_PRIVATE_KEY:
@@ -115,7 +144,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       target: ${{ steps.detect.outputs.TARGET }}
-      build_images: ${{ steps.detect.outputs.BUILD_IMAGES }}
+      images: ${{ steps.images.outputs.images }}
       base: ${{ steps.id.outputs.base }}
       repo: ${{ steps.id.outputs.repo }}
       sha: ${{ steps.commit.outputs.sha }}
@@ -166,8 +195,28 @@ jobs:
       - name: List images
         id: images
         env:
-          IMAGE_REFS: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGE_REFS || '[]' }}
-        run: echo "names=$(jq -c 'map(sub(".*/"; "") | sub("[:@].*"; ""))' <<< "$IMAGE_REFS")" >> "$GITHUB_OUTPUT"
+          IMAGES: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGES || '[]' }}
+          COMPOSE_FILES: ${{ inputs.COMPOSE_FILES }}
+          COMPOSE_ENV_FILE: ${{ inputs.COMPOSE_ENV_FILE }}
+        run: |
+          set -euo pipefail
+          compose='[]'
+          read -ra files <<< "$(tr '\n' ' ' <<< "$COMPOSE_FILES")"
+          if [ ${#files[@]} -gt 0 ]; then
+            args=()
+            for file in "${files[@]}"; do args+=(-f "$file"); done
+            if [ -n "$COMPOSE_ENV_FILE" ]; then args+=(--env-file "$COMPOSE_ENV_FILE"); fi
+            compose=$(docker compose "${args[@]}" config --format json |
+              jq -c '.services | to_entries | map(select(.value.image) | {name: .key, ref: .value.image})')
+          fi
+
+          images=$(jq -c --argjson compose "$compose" '
+            map(if type == "string" then {ref: .} else . end | .name //= (.ref | sub(".*/"; "") | sub("[:@].*"; ""))) +
+            $compose | unique_by(.name)
+          ' <<< "$IMAGES")
+          jq -r '.[] | "\(.name): \(.ref)"' <<< "$images"
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "names=$(jq -c 'map(.name)' <<< "$images")" >> "$GITHUB_OUTPUT"
 
       - name: Find lockfiles
         id: lockfiles
@@ -238,17 +287,17 @@ jobs:
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
   images:
-    name: Image SBOM -> DT (${{ matrix.ref }})
+    name: Image SBOM -> DT (${{ matrix.image.name }})
     needs: [prepare, lockfiles]
     # Runs when there were no lockfiles (lockfiles skipped), but not when one failed, since the image would be incomplete
     if: >-
       !cancelled() && needs.prepare.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.lockfiles.result) &&
-      needs.prepare.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
+      needs.prepare.outputs.images != '[]'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        ref: ${{ fromJSON(inputs.IMAGE_REFS) }}
+        image: ${{ fromJSON(needs.prepare.outputs.images) }}
     steps:
       - name: Checkout workflow repo (composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -258,53 +307,59 @@ jobs:
           path: reusable-workflow
           fetch-depth: 1
 
-      # Deployed images we build live in a registry; Trivy pulls the ref to SBOM it.
-      - name: Log in to ghcr (if the ref is on ghcr)
-        if: startsWith(matrix.ref, 'ghcr.io/')
-        uses: docker/login-action@v3
+      - name: Log in to ${{ inputs.REGISTRY }}
+        if: startsWith(matrix.image.ref, inputs.REGISTRY)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.TORQ_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-      # NOTE: for *.azurecr.io refs, an azure/login + az acr login step is needed here (TODO).
+          registry: ${{ inputs.REGISTRY }}
+          username: ${{ inputs.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || secrets.TORQ_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Derive image name
-        id: name
-        env:
-          REF: ${{ matrix.ref }}
-        run: echo "name=$(echo "$REF" | sed -E 's#.*/##; s/[:@].*//')" >> "$GITHUB_OUTPUT"
-
-      - name: Generate image SBOM
-        uses: ./reusable-workflow/.github/actions/generate-sbom
-        with:
-          NAME: ${{ steps.name.outputs.name }}
-          SCAN_TYPE: image
-          SCAN_REF: ${{ matrix.ref }}
-          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
-
-      - name: Read image digest from SBOM
+      # Scans by digest so the SBOM and the image-digest property describe the same image, even if a tag moves
+      - name: Resolve image digest
         id: digest
         env:
-          SBOM: sbom-${{ steps.name.outputs.name }}.cdx.json
-        run: echo "digest=$(jq -r '[.metadata.component.properties[]? | select(.name == "aquasecurity:trivy:RepoDigest") | .value][0] // empty' "$SBOM")" >> "$GITHUB_OUTPUT"
+          REF: ${{ matrix.image.ref }}
+        run: |
+          if ! manifest=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}'); then
+            echo "::warning::Skipping ${REF}: no registry has it (an image built on the server can't be SBOMed here)"
+            exit 0
+          fi
+          digest=$(jq -r .digest <<< "$manifest")
+          repo=${REF%%@*}
+          if [[ ${repo##*/} == *:* ]]; then repo=${repo%:*}; fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+          echo "$REF -> $repo@$digest"
+
+      - name: Generate image SBOM
+        if: steps.digest.outputs.ref
+        uses: ./reusable-workflow/.github/actions/generate-sbom
+        with:
+          NAME: ${{ matrix.image.name }}
+          SCAN_TYPE: image
+          SCAN_REF: ${{ steps.digest.outputs.ref }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
       - name: Merge the image's lockfile SBOMs
+        if: steps.digest.outputs.ref
         id: merge
         uses: ./reusable-workflow/.github/actions/merge-sboms
         with:
-          SBOM_PATH: sbom-${{ steps.name.outputs.name }}.cdx.json
-          APP: ${{ steps.name.outputs.name }}
+          SBOM_PATH: sbom-${{ matrix.image.name }}.cdx.json
+          APP: ${{ matrix.image.name }}
           LOCKFILES: ${{ needs.prepare.outputs.lockfiles }}
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
       - name: Upload image SBOM to DT
+        if: steps.digest.outputs.ref
         uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
         with:
           DT_URL: ${{ inputs.DT_URL }}
           DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ steps.name.outputs.name }}
+          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.image.name }}
           VERSION: ${{ inputs.ENVIRONMENT }}
-          BOM_PATH: sbom-${{ steps.name.outputs.name }}.cdx.json
+          BOM_PATH: sbom-${{ matrix.image.name }}.cdx.json
           TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},image"
           PROPERTIES: |
             commit-sha=${{ needs.prepare.outputs.sha }}

@@ -243,6 +243,11 @@ on:
         type: string
         default: ""
         description: "A comma or newline-separated list of repositories to checkout with the GitHub App token - if empty, only the main project repository will be checked out"
+      DEPENDENCY_TRACK_CLIENT:
+        required: false
+        type: string
+        default: ""
+        description: "Client name in Dependency-Track (e.g. ECCO). When set along with DEPENDENCY_TRACK_API_KEY, each container running after the deploy is synced to Dependency-Track"
       HEALTHCHECK_ENDPOINT:
         required: false
         type: string
@@ -277,6 +282,9 @@ on:
       GITHUB_APP_PRIVATE_KEY:
         required: false
         description: The private key of the GitHub App used to generate a token for checking out the project repository and submodules
+      DEPENDENCY_TRACK_API_KEY:
+        required: false
+        description: API key of a Dependency-Track team with VIEW_PORTFOLIO, PORTFOLIO_MANAGEMENT, BOM_UPLOAD and PROJECT_CREATION_UPLOAD
 
 jobs:
   build-and-push-images:
@@ -621,6 +629,32 @@ jobs:
             bash -s <<'EOF'
           ${{ inputs.POST_DEPLOYMENT_COMMANDS }}
           EOF
+
+  dependency-track:
+    name: Sync running containers to Dependency-Track
+    needs: deploy-containers
+    if: inputs.DEPENDENCY_TRACK_CLIENT != ''
+    uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/workflow-dependency-track.yml@v7
+    permissions:
+      contents: read
+      packages: read
+    with:
+      CLIENT: ${{ inputs.DEPENDENCY_TRACK_CLIENT }}
+      ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+      DEPLOY_TARGET: vm-docker-compose
+      PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
+      LOCKFILES_APP: ${{ inputs.PHP_SERVICE }}
+      COMPOSE_FILES: docker-compose.yaml ${{ inputs.DOCKER_COMPOSE_FILE }}
+      COMPOSE_ENV_FILE: ${{ inputs.ENV_FILE }}
+      REGISTRY: ${{ inputs.CONTAINER_REGISTRY }}
+      REGISTRY_USERNAME: ${{ inputs.CONTAINER_REGISTRY_USERNAME }}
+      SUBMODULES: ${{ inputs.SUBMODULES }}
+      GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+    secrets:
+      DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
+      REGISTRY_PASSWORD: ${{ secrets.CONTAINER_REGISTRY_PASSWORD || secrets.CALLER_GITHUB_TOKEN }}
+      GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+      GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
 
   workflow-failure-notification:
     name: Send workflow failure notification to Slack channel
