@@ -1,0 +1,120 @@
+name: "Upload SBOM to Dependency-Track"
+description: >-
+  Ensures a nested Dependency-Track project path exists (e.g.
+  <client>/<repo>/<repo>-php) and uploads a CycloneDX BOM to its leaf. The leaf's
+  version is the deployed environment, so each upload replaces that environment's
+  inventory; the commit and image behind it are recorded as project properties.
+inputs:
+  DT_URL:
+    required: false
+    default: "https://dependency-track.pimcore-na.com"
+    description: "Base URL of the Dependency-Track instance"
+  DT_API_KEY:
+    required: true
+    description: "API key of a team with BOM_UPLOAD, PROJECT_CREATION_UPLOAD, VIEW_PORTFOLIO and PORTFOLIO_MANAGEMENT"
+  PROJECT_PATH:
+    required: true
+    description: "Slash-separated hierarchy ending in the leaf, e.g. 'Acme/acme-pimcore/acme-pimcore-php'. Dependency-Track requires names to be unique per version across the whole instance"
+  VERSION:
+    required: false
+    default: ""
+    description: "Version of the leaf: the deployed environment (e.g. production). Leave empty, with no BOM_PATH, to create the path as folders only"
+  BOM_PATH:
+    required: false
+    default: ""
+    description: "Path to the CycloneDX BOM to upload to the leaf. When empty, only the path is created"
+  TAGS:
+    required: false
+    default: ""
+    description: "Comma-separated tags that replace the leaf's tags"
+  PROPERTIES:
+    required: false
+    default: ""
+    description: "Newline-separated name=value pairs set on the leaf in the 'deployment' property group, replacing earlier values. Pairs with an empty value are skipped"
+
+runs:
+  using: "composite"
+  steps:
+    - shell: bash
+      env:
+        DT_URL: ${{ inputs.DT_URL }}
+        DT_API_KEY: ${{ inputs.DT_API_KEY }}
+        PROJECT_PATH: ${{ inputs.PROJECT_PATH }}
+        VERSION: ${{ inputs.VERSION }}
+        BOM_PATH: ${{ inputs.BOM_PATH }}
+        TAGS: ${{ inputs.TAGS }}
+        PROPERTIES: ${{ inputs.PROPERTIES }}
+      run: |
+        set -euo pipefail
+        response=$(mktemp)
+        trap 'rm -f "$response"' EXIT
+
+        # Prints the HTTP status and leaves the body in $response
+        request() {
+          local method=$1 path=$2
+          shift 2
+          curl -sS -o "$response" -w '%{http_code}' -X "$method" -H "X-Api-Key: $DT_API_KEY" "$@" "$DT_URL/api/v1$path"
+        }
+
+        fail() {
+          echo "::error::Dependency-Track returned HTTP $1 for $2: $(head -c 500 "$response")" >&2
+          exit 1
+        }
+
+        # Prints the body, or fails the step on an HTTP error
+        api() {
+          local status
+          status=$(request "$@")
+          [ "$status" -lt 400 ] || fail "$status" "$1 $2"
+          cat "$response"
+        }
+
+        # Folders above the leaf have no version; only the leaf is versioned by environment
+        parent=""
+        IFS='/' read -ra segments <<< "$PROJECT_PATH"
+        last=$(( ${#segments[@]} - 1 ))
+        for i in "${!segments[@]}"; do
+          name=${segments[$i]}
+          version=""
+          [ "$i" -eq "$last" ] && version=$VERSION
+
+          projects=$(api GET /project --get --data-urlencode "name=$name" --data pageSize=1000)
+          uuid=$(jq -r --arg n "$name" --arg v "$version" \
+            '[.[] | select(.name == $n and (.version // "") == $v)][0].uuid // empty' <<< "$projects")
+
+          if [ -z "$uuid" ]; then
+            body=$(jq -nc --arg n "$name" --arg v "$version" --arg p "$parent" \
+              '{name: $n} + (if $v == "" then {} else {version: $v} end) + (if $p == "" then {} else {parent: {uuid: $p}} end)')
+            uuid=$(api PUT /project -H 'Content-Type: application/json' -d "$body" | jq -r '.uuid')
+            echo "Created Dependency-Track project $name${version:+ @ $version} ($uuid)"
+          fi
+          parent=$uuid
+        done
+        leaf=$parent
+
+        if [ -n "$TAGS" ]; then
+          tags=$(jq -Rc 'split(",") | map(gsub("^ +| +$"; "")) | map(select(. != "")) | map({name: .})' <<< "$TAGS")
+          api PATCH "/project/$leaf" -H 'Content-Type: application/json' -d "$(jq -nc --argjson t "$tags" '{tags: $t}')" > /dev/null
+        fi
+
+        # POST updates an existing property and returns 404 when there is none yet, which PUT then creates
+        while IFS= read -r pair; do
+          property=${pair%%=*}
+          value=${pair#*=}
+          [ -n "$property" ] && [ -n "$value" ] && [ "$property" != "$pair" ] || continue
+          body=$(jq -nc --arg n "$property" --arg v "$value" \
+            '{groupName: "deployment", propertyName: $n, propertyValue: $v, propertyType: "STRING"}')
+          status=$(request POST "/project/$leaf/property" -H 'Content-Type: application/json' -d "$body")
+          if [ "$status" = 404 ]; then
+            api PUT "/project/$leaf/property" -H 'Content-Type: application/json' -d "$body" > /dev/null
+          elif [ "$status" -ge 400 ]; then
+            fail "$status" "POST /project/$leaf/property"
+          fi
+          echo "Set deployment/$property = $value"
+        done <<< "$PROPERTIES"
+
+        if [ -n "$BOM_PATH" ]; then
+          echo "Uploading $BOM_PATH to $PROJECT_PATH @ $VERSION ($leaf)"
+          token=$(api POST /bom -F "project=$leaf" -F "bom=@$BOM_PATH" | jq -r '.token')
+          echo "Dependency-Track is processing the BOM (token $token)"
+        fi
