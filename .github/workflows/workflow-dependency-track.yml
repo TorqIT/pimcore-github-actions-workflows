@@ -14,7 +14,7 @@
 #         ENVIRONMENT: production
 #         # DEPLOY_TARGET: upsun                 # optional; auto-detected if omitted
 #         # IMAGE_REFS: '["ghcr.io/ecco/php:sha-abc","ghcr.io/ecco/supervisord:sha-abc"]'
-#         # LOCKFILE_NAMES: '{"bundles/studio-extensions/assets": "studio-extensions"}'   # optional
+#         # LOCKFILE_APPS: '{"bundles/acme-bundle/mcp": "mcp-server"}'   # optional; see the input
 #       secrets:
 #         DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
 
@@ -54,12 +54,17 @@ on:
         required: false
         type: string
         default: "[]"
-        description: "JSON array of DEPLOYED image refs WE build, to SBOM (empty for PaaS targets). When set, the php image covers the Composer packages, so composer.lock gets no project of its own"
-      LOCKFILE_NAMES:
+        description: "JSON array of DEPLOYED image refs WE build, to SBOM (empty for PaaS targets). The image named by LOCKFILES_APP already contains the Composer packages, so composer.lock is only scanned without it"
+      LOCKFILES_APP:
+        required: false
+        type: string
+        default: "php"
+        description: "Application the lockfiles belong to, since it serves the compiled frontends. When it's one of IMAGE_REFS (by the last part of its ref, without the tag), they're merged into that image's SBOM; otherwise they make up an application of that name on their own, e.g. on Upsun"
+      LOCKFILE_APPS:
         required: false
         type: string
         default: "{}"
-        description: "JSON object naming lockfiles' Dependency-Track projects by folder (relative to PIMCORE_ROOT, '.' for the root), overriding the names from package.json or folder paths"
+        description: "JSON object assigning a lockfile, by folder (relative to PIMCORE_ROOT), to a different application, e.g. a Node service that runs on its own"
       SUBMODULES:
         required: false
         type: boolean
@@ -114,7 +119,8 @@ jobs:
       base: ${{ steps.id.outputs.base }}
       repo: ${{ steps.id.outputs.repo }}
       sha: ${{ steps.commit.outputs.sha }}
-      lockfiles: ${{ steps.lockfiles.outputs.LOCKFILES }}
+      lockfiles: ${{ steps.assign.outputs.lockfiles }}
+      apps: ${{ steps.assign.outputs.apps }}
     steps:
       - name: Checkout workflow repo (composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,13 +163,33 @@ jobs:
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: List images
+        id: images
+        env:
+          IMAGE_REFS: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGE_REFS || '[]' }}
+        run: echo "names=$(jq -c 'map(sub(".*/"; "") | sub("[:@].*"; ""))' <<< "$IMAGE_REFS")" >> "$GITHUB_OUTPUT"
+
       - name: Find lockfiles
         id: lockfiles
         uses: ./reusable-workflow/.github/actions/find-lockfiles
         with:
           PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
-          INCLUDE_COMPOSER: ${{ !(steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGE_REFS != '[]') }}
-          NAMES: ${{ inputs.LOCKFILE_NAMES }}
+          INCLUDE_COMPOSER: ${{ !contains(fromJSON(steps.images.outputs.names), inputs.LOCKFILES_APP) }}
+
+      # Applications that aren't images are made up of their lockfiles alone
+      - name: Assign lockfiles to applications
+        id: assign
+        env:
+          LOCKFILES: ${{ steps.lockfiles.outputs.LOCKFILES }}
+          IMAGES: ${{ steps.images.outputs.names }}
+          DEFAULT_APP: ${{ inputs.LOCKFILES_APP }}
+          OVERRIDES: ${{ inputs.LOCKFILE_APPS }}
+        run: |
+          lockfiles=$(jq -c --arg default "$DEFAULT_APP" --argjson overrides "$OVERRIDES" 'map(. + {app: ($overrides[.folder] // $default)})' <<< "$LOCKFILES")
+          apps=$(jq -c --argjson images "$IMAGES" '[.[].app] | unique | map(select(. as $app | $images | index($app) | not))' <<< "$lockfiles")
+          jq -r --argjson images "$IMAGES" '.[] | .app as $app | "\(.path): \($app)\(if $images | index($app) then " image" else "" end)"' <<< "$lockfiles"
+          echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
 
       # Created here so the parallel jobs below don't race to create the same folders
       - name: Create the project's folders in DT
@@ -174,7 +200,7 @@ jobs:
           PROJECT_PATH: ${{ steps.id.outputs.base }}
 
   lockfiles:
-    name: Lockfile SBOM -> DT (${{ matrix.lockfile.path }})
+    name: Lockfile SBOM (${{ matrix.lockfile.path }})
     needs: prepare
     if: needs.prepare.outputs.lockfiles != '[]'
     runs-on: ubuntu-24.04
@@ -202,46 +228,22 @@ jobs:
           GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
           GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
 
+      # Uploaded as an artifact, then merged into its application's SBOM by the images or apps job
       - name: Generate lockfile SBOM
         uses: ./reusable-workflow/.github/actions/generate-sbom
         with:
-          NAME: ${{ matrix.lockfile.name }}
+          NAME: lockfile-${{ matrix.lockfile.id }}
           SCAN_TYPE: fs
           SCAN_REF: ${{ matrix.lockfile.path }}
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
-      # Trivy leaves out development dependencies, so a lockfile with only those has nothing that's deployed
-      - name: Count packages in SBOM
-        id: count
-        env:
-          SBOM: sbom-${{ matrix.lockfile.name }}.cdx.json
-          LOCKFILE: ${{ matrix.lockfile.path }}
-        run: |
-          packages=$(jq '[.components[]? | select(.type == "library")] | length' "$SBOM")
-          echo "packages=$packages" >> "$GITHUB_OUTPUT"
-          if [ "$packages" = 0 ]; then
-            echo "::notice::$LOCKFILE has only development dependencies, so it isn't uploaded"
-          fi
-
-      - name: Upload lockfile SBOM to DT
-        if: steps.count.outputs.packages != '0'
-        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
-        with:
-          DT_URL: ${{ inputs.DT_URL }}
-          DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.lockfile.name }}
-          VERSION: ${{ inputs.ENVIRONMENT }}
-          BOM_PATH: sbom-${{ matrix.lockfile.name }}.cdx.json
-          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},${{ matrix.lockfile.ecosystem }}"
-          PROPERTIES: |
-            commit-sha=${{ needs.prepare.outputs.sha }}
-            lockfile=${{ matrix.lockfile.path }}
-            deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
   images:
     name: Image SBOM -> DT (${{ matrix.ref }})
-    needs: prepare
-    if: needs.prepare.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
+    needs: [prepare, lockfiles]
+    # Runs when there were no lockfiles (lockfiles skipped), but not when one failed, since the image would be incomplete
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.lockfiles.result) &&
+      needs.prepare.outputs.build_images == 'true' && inputs.IMAGE_REFS != '[]'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -286,6 +288,15 @@ jobs:
           SBOM: sbom-${{ steps.name.outputs.name }}.cdx.json
         run: echo "digest=$(jq -r '[.metadata.component.properties[]? | select(.name == "aquasecurity:trivy:RepoDigest") | .value][0] // empty' "$SBOM")" >> "$GITHUB_OUTPUT"
 
+      - name: Merge the image's lockfile SBOMs
+        id: merge
+        uses: ./reusable-workflow/.github/actions/merge-sboms
+        with:
+          SBOM_PATH: sbom-${{ steps.name.outputs.name }}.cdx.json
+          APP: ${{ steps.name.outputs.name }}
+          LOCKFILES: ${{ needs.prepare.outputs.lockfiles }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
+
       - name: Upload image SBOM to DT
         uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
         with:
@@ -298,6 +309,48 @@ jobs:
           PROPERTIES: |
             commit-sha=${{ needs.prepare.outputs.sha }}
             image-digest=${{ steps.digest.outputs.digest }}
+            lockfiles=${{ steps.merge.outputs.LOCKFILE_PATHS }}
+            deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+  apps:
+    name: Application SBOM -> DT (${{ matrix.app }})
+    needs: [prepare, lockfiles]
+    if: needs.prepare.outputs.apps != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.prepare.outputs.apps) }}
+    steps:
+      - name: Checkout workflow repo (composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/pimcore-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Merge the application's lockfile SBOMs
+        id: merge
+        uses: ./reusable-workflow/.github/actions/merge-sboms
+        with:
+          SBOM_PATH: sbom-${{ matrix.app }}.cdx.json
+          APP: ${{ matrix.app }}
+          LOCKFILES: ${{ needs.prepare.outputs.lockfiles }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
+
+      - name: Upload application SBOM to DT
+        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
+        with:
+          DT_URL: ${{ inputs.DT_URL }}
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.app }}
+          VERSION: ${{ inputs.ENVIRONMENT }}
+          BOM_PATH: sbom-${{ matrix.app }}.cdx.json
+          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},application"
+          PROPERTIES: |
+            commit-sha=${{ needs.prepare.outputs.sha }}
+            lockfiles=${{ steps.merge.outputs.LOCKFILE_PATHS }}
             deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   runtime:

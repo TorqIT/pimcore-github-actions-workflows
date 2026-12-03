@@ -1,8 +1,7 @@
 name: "Find lockfiles"
 description: >-
   Lists a project's npm lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml), plus its root composer.lock when
-  asked, each with a Dependency-Track project name: the name in the lockfile's package.json, or its folder path when
-  that has none (frontend at the root). composer.lock is named composer.
+  asked.
 inputs:
   PROJECT_DIR:
     required: false
@@ -12,13 +11,9 @@ inputs:
     required: false
     default: "true"
     description: "Whether to include the root composer.lock. Leave it out when an image SBOM already covers the Composer packages"
-  NAMES:
-    required: false
-    default: "{}"
-    description: "JSON object mapping a lockfile's folder (relative to PROJECT_DIR, '.' for the root) to the name to use instead"
 outputs:
   LOCKFILES:
-    description: "JSON array of {path, name, ecosystem}, with path relative to the workspace"
+    description: "JSON array of {path, folder, id}: path relative to the workspace, folder relative to PROJECT_DIR, and an id unique to the lockfile for naming artifacts"
     value: ${{ steps.find.outputs.lockfiles }}
 
 runs:
@@ -29,46 +24,25 @@ runs:
       env:
         PROJECT_DIR: ${{ inputs.PROJECT_DIR }}
         INCLUDE_COMPOSER: ${{ inputs.INCLUDE_COMPOSER }}
-        NAMES: ${{ inputs.NAMES }}
       run: |
         set -euo pipefail
         cd "$PROJECT_DIR"
 
-        name_for() {
-          local file=$1 dir name
-          dir=$(dirname "${file#./}")
-          name=$(jq -r --arg d "$dir" '.[$d] // empty' <<< "$NAMES")
-          if [ -z "$name" ]; then
-            case $file in
-              *composer.lock) name=composer ;;
-              *) name=$(jq -r '.name // empty | sub("^@[^/]+/"; "")' "$dir/package.json" 2> /dev/null || true) ;;
-            esac
-          fi
-          if [ -z "$name" ]; then
-            name=$dir
-            [ "$name" = . ] && name=frontend
-          fi
-          echo "$name" | tr -c 'A-Za-z0-9._\n-' '-'
-        }
+        lockfiles=$(
+          {
+            find . \( -name node_modules -o -name vendor -o -name .git -o -name reusable-workflow \) -prune -o \
+              -type f \( -name package-lock.json -o -name yarn.lock -o -name pnpm-lock.yaml \) -print
+            if [ "$INCLUDE_COMPOSER" = true ] && [ -f composer.lock ]; then
+              echo ./composer.lock
+            fi
+          } | sort | while read -r file; do
+            jq -nc \
+              --arg path "$(realpath --relative-to="$GITHUB_WORKSPACE" "$file")" \
+              --arg folder "$(dirname "${file#./}")" \
+              --arg id "$(printf %s "${file#./}" | tr -c 'A-Za-z0-9._-' '-')" \
+              '{path: $path, folder: $folder, id: $id}'
+          done | jq -sc .
+        )
 
-        {
-          find . \( -name node_modules -o -name vendor -o -name .git -o -name reusable-workflow \) -prune -o \
-            -type f \( -name package-lock.json -o -name yarn.lock -o -name pnpm-lock.yaml \) -print
-          if [ "$INCLUDE_COMPOSER" = true ] && [ -f composer.lock ]; then
-            echo ./composer.lock
-          fi
-        } | sort | while read -r file; do
-          ecosystem=npm
-          [[ $file == *composer.lock ]] && ecosystem=composer
-          path=$(realpath --relative-to="$GITHUB_WORKSPACE" "$file")
-          jq -nc --arg path "$path" --arg name "$(name_for "$file")" --arg ecosystem "$ecosystem" '{path: $path, name: $name, ecosystem: $ecosystem}'
-        done | jq -sc . > "$RUNNER_TEMP/lockfiles.json"
-
-        duplicates=$(jq -r 'group_by(.name) | map(select(length > 1)) | .[] | "\(.[0].name): \(map(.path) | join(", "))"' "$RUNNER_TEMP/lockfiles.json")
-        if [ -n "$duplicates" ]; then
-          echo "::error::These lockfiles would share a Dependency-Track project name. Name them with LOCKFILE_NAMES: $duplicates"
-          exit 1
-        fi
-
-        jq -r '.[] | "\(.path) -> \(.name)"' "$RUNNER_TEMP/lockfiles.json"
-        echo "lockfiles=$(cat "$RUNNER_TEMP/lockfiles.json")" >> "$GITHUB_OUTPUT"
+        jq -r '.[].path' <<< "$lockfiles"
+        echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
