@@ -100,11 +100,6 @@ on:
         type: boolean
         default: false
         description: "Whether to use a GitHub App token for checking out the project repository and submodules"
-      COLLECT_RUNTIME:
-        required: false
-        type: boolean
-        default: false
-        description: "PHASE 2: also sync runtime third-party deps we run but don't build"
       DT_URL:
         required: false
         type: string
@@ -176,7 +171,6 @@ jobs:
         with:
           PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
           DEPLOY_TARGET: ${{ inputs.DEPLOY_TARGET }}
-          COLLECT_RUNTIME: ${{ inputs.COLLECT_RUNTIME }}
 
       - name: Compute DT base path
         id: id
@@ -407,17 +401,3 @@ jobs:
             commit-sha=${{ needs.prepare.outputs.sha }}
             lockfiles=${{ steps.merge.outputs.LOCKFILE_PATHS }}
             deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
-  runtime:
-    name: Runtime third-party components -> DT (PHASE 2)
-    needs: prepare
-    if: ${{ inputs.COLLECT_RUNTIME }}
-    runs-on: ubuntu-24.04
-    steps:
-      - run: |
-          echo "PHASE 2 stub. Consume detect.RUNTIME_COMPONENTS_JSON:"
-          echo " - resolve floating tags (:latest/:alpine/:2) to a digest/real version"
-          echo " - Trivy image SBOM for compose/azure images; register coarse component for"
-          echo "   Upsun service types / Azure managed-service SKUs (no pullable image)"
-          echo " - upload under <base>/<repo>-<name>; reconcile components claimed by >1 adapter"
-          echo "   (e.g. Redis appears in Azure compose but is actually an ACA Container App)"

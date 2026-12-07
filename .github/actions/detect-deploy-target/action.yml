@@ -15,10 +15,6 @@ inputs:
     required: false
     default: ""
     description: "Explicit override; skips inference when set"
-  COLLECT_RUNTIME:
-    required: false
-    default: "false"
-    description: "PHASE 2: also enumerate runtime third-party deps (compose image: / Upsun services / Azure params)"
 outputs:
   TARGET:
     description: "Resolved deploy target"
@@ -26,12 +22,6 @@ outputs:
   BUILD_IMAGES:
     description: "Whether we build a deployed image whose SBOM should be generated"
     value: ${{ steps.detect.outputs.build_images }}
-  RUNTIME_SOURCES:
-    description: "JSON array of pluggable adapters for runtime deps (a project can need several): any of compose | upsun-services | azure-params"
-    value: ${{ steps.detect.outputs.runtime_sources }}
-  RUNTIME_COMPONENTS_JSON:
-    description: "PHASE 2: JSON array of {ref,pinned} runtime third-party components ([] unless COLLECT_RUNTIME)"
-    value: ${{ steps.detect.outputs.runtime_components_json }}
 
 runs:
   using: "composite"
@@ -41,7 +31,6 @@ runs:
       env:
         PROJECT_DIR: ${{ inputs.PROJECT_DIR }}
         EXPLICIT: ${{ inputs.DEPLOY_TARGET }}
-        COLLECT_RUNTIME: ${{ inputs.COLLECT_RUNTIME }}
       run: |
         set -euo pipefail
         dir="$PROJECT_DIR"
@@ -64,56 +53,13 @@ runs:
         elif $sig_compose; then target="vm-docker-compose"
         else target="other"; fi
 
-        # A project can need SEVERAL runtime adapters at once (Azure especially:
-        # Redis as a Container App via azure-params, plus OpenSearch/Mercure/Gotenberg
-        # as docker-compose on Ansible VMs).
         case "$target" in
-          upsun)                build_images=false; runtime_sources='["upsun-services"]' ;;
-          azure-container-apps) build_images=true;  runtime_sources='["azure-params","compose"]' ;;
-          vm-docker-compose)    build_images=true;  runtime_sources='["compose"]' ;;
-          *)                    build_images=false; runtime_sources='[]' ;;
+          azure-container-apps|vm-docker-compose) build_images=true ;;
+          *)                                      build_images=false ;;
         esac
-
-        # PHASE 2 — runtime enumeration (gated). Only compose/upsun-services implemented;
-        # azure-params is a deliberate stub so the interface exists without being built out.
-        runtime_json='[]'
-        if [ "$COLLECT_RUNTIME" = "true" ]; then
-          DEVONLY='smtp4dev|mailhog|mailpit|adminer|phpmyadmin|grafana|k6|kibana|influxdb|portainer|dozzle|netdata'
-          tmp="$(mktemp)"; echo '[]' > "$tmp"
-          add(){ ref="$1"; [ -z "$ref" ] && return
-                 echo "$ref" | grep -qiE "$DEVONLY" && return
-                 pinned=false; echo "$ref" | grep -qE ':[0-9]' && pinned=true
-                 jq --arg r "$ref" --argjson p $pinned '. + [{ref:$r,pinned:$p}]' "$tmp" > "$tmp.n" && mv "$tmp.n" "$tmp"; }
-          for src in $(echo "$runtime_sources" | jq -r '.[]'); do
-           case "$src" in
-            compose)
-              while IFS= read -r img; do
-                img="$(echo "$img" | sed -E 's/^\s*image:\s*//; s/["'"'"']//g')"
-                # skip images we build ourselves (covered by built-image SBOMs)
-                echo "$img" | grep -qE 'ghcr\.io/|azurecr\.io/|:(ci|dev|prod)|/(pim|php|init|supervisord|agent-server)[:@]' && continue
-                add "$img"
-              done < <(grep -hE '^\s*image:' "$dir"/docker-compose*.y*ml 2>/dev/null | sort -u) ;;
-            upsun-services)
-              for f in "$dir/.platform/services.yaml" "$dir/.upsun/config.yaml"; do
-                [ -e "$f" ] || continue
-                while IFS= read -r t; do
-                  t="$(echo "$t" | sed -E 's/^\s*type:\s*//; s/["'"'"']//g')"
-                  # drop infra primitives that aren't vuln-relevant
-                  echo "$t" | grep -qE '^(network-storage|storage)' && continue
-                  add "$t"
-                done < <(grep -E '^\s*type:\s*[a-z]' "$f" | grep -vE '^\s*#')
-              done ;;
-            azure-params)
-              echo "::notice::azure-params runtime adapter not implemented yet (reads .azure/parameters*.json: ACA app + Redis container-app image)" ;;
-           esac
-          done
-          runtime_json="$(jq -c 'unique' "$tmp")"
-        fi
 
         {
           echo "target=$target"
           echo "build_images=$build_images"
-          echo "runtime_sources=$runtime_sources"
-          echo "runtime_components_json=$runtime_json"
         } >> "$GITHUB_OUTPUT"
-        echo "Detected target=$target build_images=$build_images runtime_sources=$runtime_sources"
+        echo "Detected target=$target build_images=$build_images"
