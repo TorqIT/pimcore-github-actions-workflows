@@ -11,14 +11,10 @@ inputs:
   SEMGREP_OUTCOME:
     required: true
     description: "Outcome of the Semgrep SAST scan (success/failure/skipped)"
-  INIT:
+  APPLICATIONS:
     required: false
-    default: "true"
-    description: "Whether the project uses an init container (omits the init Trivy row when false)"
-  AGENT_SERVER:
-    required: false
-    default: "false"
-    description: "Whether the agent-server image was built and scanned (adds the agent-server Trivy row when true)"
+    default: "[]"
+    description: "JSON array of the applications whose SBOMs Trivy scanned, one row each"
   REF:
     required: true
     description: "The branch/ref name used in the comment marker for deduplication"
@@ -51,34 +47,23 @@ runs:
         path: ./scan-results
       continue-on-error: true
 
-    - name: Download Trivy results (init)
+    - name: Download Trivy results
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
-        name: trivy-results-init-${{ steps.ref-slug.outputs.slug }}
-        path: ./trivy-results-init
+        pattern: trivy-results-*-${{ steps.ref-slug.outputs.slug }}
+        path: ./trivy-downloads
       continue-on-error: true
 
-    - name: Download Trivy results (php)
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        name: trivy-results-php-${{ steps.ref-slug.outputs.slug }}
-        path: ./trivy-results-php
-      continue-on-error: true
-
-    - name: Download Trivy results (supervisord)
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        name: trivy-results-supervisord-${{ steps.ref-slug.outputs.slug }}
-        path: ./trivy-results-supervisord
-      continue-on-error: true
-
-    - name: Download Trivy results (agent-server)
-      if: inputs.AGENT_SERVER == 'true'
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
-        name: trivy-results-agent-server-${{ steps.ref-slug.outputs.slug }}
-        path: ./trivy-results-agent-server
-      continue-on-error: true
+    - name: Name Trivy results by application
+      shell: bash
+      env:
+        SUFFIX: -${{ steps.ref-slug.outputs.slug }}
+      run: |
+        for dir in ./trivy-downloads/trivy-results-*; do
+          [ -d "$dir" ] || continue
+          name=${dir##*/}
+          mv "$dir" "./${name%"$SUFFIX"}"
+        done
 
     - name: Post security scan results to PR
       shell: bash
@@ -90,8 +75,7 @@ runs:
         NPM_OUTCOME: ${{ inputs.NPM_OUTCOME }}
         COMPOSER_OUTCOME: ${{ inputs.COMPOSER_OUTCOME }}
         SEMGREP_OUTCOME: ${{ inputs.SEMGREP_OUTCOME }}
-        INIT: ${{ inputs.INIT }}
-        AGENT_SERVER: ${{ inputs.AGENT_SERVER }}
+        APPLICATIONS: ${{ inputs.APPLICATIONS }}
         REF: ${{ inputs.REF }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
@@ -109,28 +93,10 @@ runs:
           echo "${path#./}"
         }
 
-        print_npm_ignore_hint() {
-          local nsprc_path advisory_id="${2:-GHSA-xxxx-xxxx-xxxx}"
-          nsprc_path=$(project_path "$1/.nsprc")
-          printf '%s\n' '<details>' '<summary>How to ignore an npm advisory</summary>' ''
-          printf '%s\n' "If an advisory does not affect this project, add it to \`$nsprc_path\` (next to its \`package-lock.json\`):" ''
-          printf '%s\n' '```json' '{' "  \"$advisory_id\": {" '    "notes": "Why this does not affect us",' "    \"expiry\": \"$ignore_expiry\"" '  }' '}' '```' ''
-          printf '%s\n' "The exception stops applying after \`expiry\`." '' '</details>' ''
-        }
-
-        print_composer_ignore_hint() {
-          local composer_path advisory_id="${1:-CVE-xxxx-xxxxx}"
-          composer_path=$(project_path "${PIMCORE_ROOT:-.}/composer.json")
-          printf '%s\n' '<details>' '<summary>How to ignore a Composer advisory</summary>' ''
-          printf '%s\n' "If an advisory does not affect this project, add it to \`config.audit.ignore\` in \`$composer_path\`:" ''
-          printf '%s\n' '```json' '"config": {' '  "audit": {' '    "ignore": {' "      \"$advisory_id\": \"Why this does not affect us (review by $ignore_expiry)\"" '    }' '  }' '}' '```' ''
-          printf '%s\n' "Composer ignores never expire, so put a review date in the reason." '' '</details>' ''
-        }
-
         print_trivy_ignore_hint() {
           local ignore_path advisory_id="${1:-CVE-xxxx-xxxxx}"
           ignore_path=$(project_path "${TRIVYIGNORE_PATH:-./.trivyignore.yaml}")
-          printf '%s\n' '<details>' '<summary>How to ignore an image vulnerability</summary>' ''
+          printf '%s\n' '<details>' '<summary>How to ignore a vulnerability</summary>' ''
           printf '%s\n' "If a vulnerability does not affect this project, add it to \`$ignore_path\`:" ''
           printf '%s\n' '```yaml' 'vulnerabilities:' "  - id: $advisory_id" '    statement: Why this does not affect us' "    expired_at: $ignore_expiry" '```' ''
           if [ -z "$TRIVYIGNORE_PATH" ]; then
@@ -164,9 +130,6 @@ runs:
           jq -e 'length > 0' "$1" >/dev/null 2>&1
         }
 
-        php_outcome=$(cat ./trivy-results-php/trivy-php-status.txt 2>/dev/null || echo "unknown")
-        supervisord_outcome=$(cat ./trivy-results-supervisord/trivy-supervisord-status.txt 2>/dev/null || echo "unknown")
-
         status_icon() {
           case "$1" in
             success) echo "✅ Passed" ;;
@@ -176,19 +139,26 @@ runs:
           esac
         }
 
-        if [[ "$INIT" == "true" ]]; then
-          init_outcome=$(cat ./trivy-results-init/trivy-init-status.txt 2>/dev/null || echo "unknown")
-          labels=("npm audit" "Composer audit" "Semgrep SAST" "Trivy (init image)" "Trivy (php image)" "Trivy (supervisord image)")
-          outcomes=("$npm_outcome" "$composer_outcome" "$semgrep_outcome" "$init_outcome" "$php_outcome" "$supervisord_outcome")
-        else
-          labels=("npm audit" "Composer audit" "Semgrep SAST" "Trivy (php image)" "Trivy (supervisord image)")
-          outcomes=("$npm_outcome" "$composer_outcome" "$semgrep_outcome" "$php_outcome" "$supervisord_outcome")
-        fi
-        if [[ "$AGENT_SERVER" == "true" ]]; then
-          agent_server_outcome=$(cat ./trivy-results-agent-server/trivy-agent-server-status.txt 2>/dev/null || echo "unknown")
-          labels+=("Trivy (agent-server image)")
-          outcomes+=("$agent_server_outcome")
-        fi
+        # npm audit and composer audit only report; Trivy decides whether dependencies fail CI
+        report_only_icon() {
+          case "$1" in
+            failure) echo "⚠️ Findings (doesn't fail CI)" ;;
+            *) status_icon "$1" ;;
+          esac
+        }
+
+        mapfile -t trivy_names < <(jq -r '.[]' <<< "$APPLICATIONS")
+        trivy_outcomes=()
+        for name in "${trivy_names[@]}"; do
+          trivy_outcomes+=("$(cat "./trivy-results-${name}/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")")
+        done
+
+        labels=("Semgrep SAST")
+        outcomes=("$semgrep_outcome")
+        for i in "${!trivy_names[@]}"; do
+          labels+=("Trivy (${trivy_names[$i]})")
+          outcomes+=("${trivy_outcomes[$i]}")
+        done
 
         failure_count=0
         for i in "${!outcomes[@]}"; do
@@ -226,6 +196,8 @@ runs:
           for i in "${!labels[@]}"; do
             echo "| ${labels[$i]} | $(status_icon "${outcomes[$i]}") |"
           done
+          echo "| npm audit | $(report_only_icon "$npm_outcome") |"
+          echo "| Composer audit | $(report_only_icon "$composer_outcome") |"
 
           # Abandoned Composer packages don't fail the build (composer-scan runs
           # `--abandoned=report`), so surface them here unconditionally rather
@@ -263,6 +235,8 @@ runs:
               echo ""
               echo "<details>"
               echo "<summary><strong>npm audit</strong></summary>"
+              echo ""
+              echo "Doesn't fail CI: Trivy checks the same packages in each application's SBOM."
               echo ""
               found_any=false
               npm_assessment=$(assessment_file ./scan-results/npm-assessment.json)
@@ -397,7 +371,7 @@ runs:
                   risk(root_advisories($vulns; .key; []) | unique | map(split("/") | last)) as $risk |
                   [
                     .key,
-                    marked(if .value.severity == "moderate" then "MEDIUM" else (.value.severity | ascii_upcase) end; $risk),
+                    marked(if .value.severity == "moderate" then "MEDIUM" else (.value.severity | ascii_upcase) end; {blocking: false}),
                     ($installed | join(", ")),
                     (if ($fa | type) == "object" and $fa.name != .key then ("via " + $fa.name + "@" + $fa.version)
                      elif $patched != null then $patched
@@ -458,9 +432,6 @@ runs:
                   echo "| \`$pkg\` | $severity | \`$installed\` | \`$fix_ver\` | $advisory_col | $kev | $epss | $cmd |"
                 done <<< "$rows"
                 echo ""
-                first_advisory_url=$(head -n 1 <<< "$rows" | cut -f6 | cut -d' ' -f1)
-                if [ "$first_advisory_url" = "-" ]; then first_advisory_url=""; fi
-                print_npm_ignore_hint "$scan_dir" "$(basename "${first_advisory_url:-GHSA-xxxx-xxxx-xxxx}")"
               done
               if [ "$found_any" = false ]; then
                 echo "Could not parse detailed results — refer to the [action logs]($LOGS_URL)."
@@ -474,6 +445,8 @@ runs:
               echo ""
               echo "<details>"
               echo "<summary><strong>Composer audit</strong></summary>"
+              echo ""
+              echo "Doesn't fail CI: Trivy checks the same packages in each application's SBOM."
               echo ""
               install_exit_code=$(cat ./scan-results/composer-install-exit.txt 2>/dev/null || echo "0")
               if [ "$install_exit_code" != "0" ]; then
@@ -541,7 +514,7 @@ runs:
                   .value[] |
                   select(.ignored != true and ((.severity // "") | IN("critical", "high", "medium"))) |
                   risk([.advisoryId]) as $risk |
-                  [$pkg, marked(.severity | ascii_upcase; $risk), $current_ver,
+                  [$pkg, marked(.severity | ascii_upcase; {blocking: false}), $current_ver,
                    (fix_for($current_ver; .affectedVersions) // .affectedVersions // ""),
                    (.advisoryId // "-"), (.link // "-"), (.cve // "-"), $risk.kev, $risk.epss]] |
                   sort_by(.[1] | startswith("⚠️")) | .[] |
@@ -562,7 +535,6 @@ runs:
                     echo "| \`$pkg\` | $severity | \`$current_ver\` | \`$fix_ver\` | $advisory_col | $kev | $epss | \`composer update $pkg\` |"
                   done <<< "$rows"
                   echo ""
-                  print_composer_ignore_hint "$(head -n 1 <<< "$rows" | awk -F'\t' '{ print ($7 != "-" && $7 != "") ? $7 : $5 }')"
                 else
                   echo "No CRITICAL, HIGH or MEDIUM advisories found — refer to the [action logs]($LOGS_URL) for lower-severity findings."
                   echo ""
@@ -614,25 +586,11 @@ runs:
               echo ""
             fi
 
-            if [[ "$INIT" == "true" ]]; then
-              trivy_names=("init" "php" "supervisord")
-              trivy_labels=("Trivy (init image)" "Trivy (php image)" "Trivy (supervisord image)")
-              trivy_outcomes=("$init_outcome" "$php_outcome" "$supervisord_outcome")
-            else
-              trivy_names=("php" "supervisord")
-              trivy_labels=("Trivy (php image)" "Trivy (supervisord image)")
-              trivy_outcomes=("$php_outcome" "$supervisord_outcome")
-            fi
-            if [[ "$AGENT_SERVER" == "true" ]]; then
-              trivy_names+=("agent-server")
-              trivy_labels+=("Trivy (agent-server image)")
-              trivy_outcomes+=("$agent_server_outcome")
-            fi
             trivy_failed=false
             trivy_ignore_id=""
             for j in "${!trivy_names[@]}"; do
               name="${trivy_names[$j]}"
-              label="${trivy_labels[$j]}"
+              label="Trivy (${name})"
               t_outcome="${trivy_outcomes[$j]}"
               if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ] || has_findings "./trivy-results-${name}/trivy-${name}-assessment.json"; then
                 echo ""
@@ -640,10 +598,10 @@ runs:
                 echo "<summary><strong>$label</strong></summary>"
                 echo ""
                 if [ "$t_outcome" = "skipped" ]; then
-                  echo "The Trivy scan was skipped, likely because the Docker image build failed. Refer to the [action logs]($LOGS_URL) for details."
+                  echo "The Trivy scan was skipped because this application's SBOM couldn't be built (an image build or lockfile SBOM failed). Refer to the [action logs]($LOGS_URL) for details."
                   echo ""
                 else
-                  echo "These may contain OS-level package vulnerabilities that require updates (e.g. \`apt update <package>\`) to be added to the Dockerfile."
+                  echo "Fix OS packages in the Dockerfile, and Composer or npm packages in their lockfile. Location shows where each package was found."
                   echo ""
                   trivy_json="./trivy-results-${name}/trivy-${name}.json"
                   trivy_failed=true

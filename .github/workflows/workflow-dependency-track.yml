@@ -138,13 +138,13 @@ jobs:
     if: needs.enabled.outputs.enabled == 'true'
     runs-on: ubuntu-24.04
     outputs:
-      target: ${{ steps.detect.outputs.TARGET }}
-      images: ${{ steps.images.outputs.images }}
+      target: ${{ steps.applications.outputs.TARGET }}
+      images: ${{ steps.applications.outputs.IMAGES }}
       base: ${{ steps.id.outputs.base }}
       repo: ${{ steps.id.outputs.repo }}
       sha: ${{ steps.commit.outputs.sha }}
-      lockfiles: ${{ steps.assign.outputs.lockfiles }}
-      apps: ${{ steps.assign.outputs.apps }}
+      lockfiles: ${{ steps.applications.outputs.LOCKFILES }}
+      apps: ${{ steps.applications.outputs.APPS }}
     steps:
       - name: Checkout workflow repo (composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,12 +165,17 @@ jobs:
           GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
           GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
 
-      - name: Detect deploy target
-        id: detect
-        uses: ./reusable-workflow/.github/actions/detect-deploy-target
+      - name: List applications
+        id: applications
+        uses: ./reusable-workflow/.github/actions/list-applications
         with:
           PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
           DEPLOY_TARGET: ${{ inputs.DEPLOY_TARGET }}
+          IMAGES: ${{ inputs.IMAGES }}
+          COMPOSE_FILES: ${{ inputs.COMPOSE_FILES }}
+          COMPOSE_ENV_FILE: ${{ inputs.COMPOSE_ENV_FILE }}
+          LOCKFILES_APP: ${{ inputs.LOCKFILES_APP }}
+          LOCKFILE_APPS: ${{ inputs.LOCKFILE_APPS }}
 
       - name: Compute DT base path
         id: id
@@ -185,54 +190,6 @@ jobs:
       - name: Resolve deployed commit
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: List images
-        id: images
-        env:
-          IMAGES: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGES || '[]' }}
-          COMPOSE_FILES: ${{ inputs.COMPOSE_FILES }}
-          COMPOSE_ENV_FILE: ${{ inputs.COMPOSE_ENV_FILE }}
-        run: |
-          set -euo pipefail
-          compose='[]'
-          read -ra files <<< "$(tr '\n' ' ' <<< "$COMPOSE_FILES")"
-          if [ ${#files[@]} -gt 0 ]; then
-            args=()
-            for file in "${files[@]}"; do args+=(-f "$file"); done
-            if [ -n "$COMPOSE_ENV_FILE" ]; then args+=(--env-file "$COMPOSE_ENV_FILE"); fi
-            compose=$(docker compose "${args[@]}" config --format json |
-              jq -c '.services | to_entries | map(select(.value.image) | {name: .key, ref: .value.image})')
-          fi
-
-          images=$(jq -c --argjson compose "$compose" '
-            map(if type == "string" then {ref: .} else . end | .name //= (.ref | sub(".*/"; "") | sub("[:@].*"; ""))) +
-            $compose | unique_by(.name)
-          ' <<< "$IMAGES")
-          jq -r '.[] | "\(.name): \(.ref)"' <<< "$images"
-          echo "images=$images" >> "$GITHUB_OUTPUT"
-          echo "names=$(jq -c 'map(.name)' <<< "$images")" >> "$GITHUB_OUTPUT"
-
-      - name: Find lockfiles
-        id: lockfiles
-        uses: ./reusable-workflow/.github/actions/find-lockfiles
-        with:
-          PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
-          INCLUDE_COMPOSER: ${{ !contains(fromJSON(steps.images.outputs.names), inputs.LOCKFILES_APP) }}
-
-      # Applications that aren't images are made up of their lockfiles alone
-      - name: Assign lockfiles to applications
-        id: assign
-        env:
-          LOCKFILES: ${{ steps.lockfiles.outputs.LOCKFILES }}
-          IMAGES: ${{ steps.images.outputs.names }}
-          DEFAULT_APP: ${{ inputs.LOCKFILES_APP }}
-          OVERRIDES: ${{ inputs.LOCKFILE_APPS }}
-        run: |
-          lockfiles=$(jq -c --arg default "$DEFAULT_APP" --argjson overrides "$OVERRIDES" 'map(. + {app: ($overrides[.folder] // $default)})' <<< "$LOCKFILES")
-          apps=$(jq -c --argjson images "$IMAGES" '[.[].app] | unique | map(select(. as $app | $images | index($app) | not))' <<< "$lockfiles")
-          jq -r --argjson images "$IMAGES" '.[] | .app as $app | "\(.path): \($app)\(if $images | index($app) then " image" else "" end)"' <<< "$lockfiles"
-          echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
-          echo "apps=$apps" >> "$GITHUB_OUTPUT"
 
       # Created here so the parallel jobs below don't race to create the same folders
       - name: Create the project's folders in DT

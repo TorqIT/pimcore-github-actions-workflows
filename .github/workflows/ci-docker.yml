@@ -159,6 +159,16 @@ on:
         type: string
         default: ""
         description: "Path to .trivyignore.yaml file (e.g. ./.trivyignore.yaml)"
+      DEPLOY_TARGET:
+        required: false
+        type: string
+        default: ""
+        description: "Override deploy target detection: upsun | azure-container-apps | vm-docker-compose | other. Images are only scanned on targets that deploy them"
+      LOCKFILE_APPS:
+        required: false
+        type: string
+        default: "{}"
+        description: "JSON object assigning a lockfile, by folder (relative to PIMCORE_ROOT), to an application other than php. Pass the same value to the Dependency-Track workflow"
       RUN_TIME_SECRETS_AS_ENV_VARS:
         type: boolean
         required: false
@@ -299,14 +309,6 @@ jobs:
         env:
           SEMGREP_SEND_METRICS: off
 
-      - name: Generate dependencies SBOM
-        uses: ./reusable-workflow/.github/actions/generate-sbom
-        with:
-          NAME: dependencies
-          SCAN_TYPE: fs
-          SCAN_REF: "."
-          ARTIFACT_SUFFIX: ${{ steps.ref-slug.outputs.slug }}
-
       - name: Upload scan results
         if: always()
         run: |
@@ -332,18 +334,113 @@ jobs:
           path: scan-results/
           if-no-files-found: ignore
 
-      - name: Fail if any scan found issues
-        if: >-
-          steps.npm-scan.outcome == 'failure' ||
-          steps.composer-scan.outcome == 'failure' ||
-          steps.semgrep-scan.outcome == 'failure'
+      # npm audit and composer audit only report: Trivy decides whether dependencies fail CI (see the scan job)
+      - name: Fail if Semgrep found issues
+        if: steps.semgrep-scan.outcome == 'failure'
         run: |
-          echo "One or more vulnerability scans found issues - see PR comment for details"
+          echo "Semgrep found issues - see PR comment for details"
           exit 1
 
-  build:
-    name: Build and scan ${{ matrix.name }} image
+  applications:
+    name: List applications
     runs-on: ${{ inputs.RUNNER }}
+    outputs:
+      slug: ${{ steps.ref-slug.outputs.slug }}
+      image_names: ${{ steps.applications.outputs.IMAGE_NAMES }}
+      lockfiles: ${{ steps.applications.outputs.LOCKFILES }}
+      all: ${{ steps.applications.outputs.ALL }}
+    steps:
+      - name: Checkout workflow repository to use composite actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/pimcore-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Check out project repository and submodules
+        uses: ./reusable-workflow/.github/actions/checkout
+        with:
+          PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
+          PROJECT_REPOSITORY_REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          SUBMODULES: ${{ inputs.SUBMODULES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+
+      - name: Install jq
+        uses: dcarbone/install-jq-action@4fcb5062d7ce9bc4382d1a352d19ba3ba2c317c1 # v4.0.1
+        with:
+          version: "1.7"
+
+      - name: Compute ref slug
+        id: ref-slug
+        env:
+          REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+        run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: List the images CI builds
+        id: built
+        env:
+          INIT: ${{ inputs.INIT }}
+          AGENT_SERVER: ${{ inputs.AGENT_SERVER }}
+        run: |
+          echo "images=$(jq -nc --argjson init "$INIT" --argjson agent "$AGENT_SERVER" '
+            [(if $init then "init" else empty end), "php", "supervisord", (if $agent then "agent-server" else empty end)] |
+            map({name: ., ref: .})
+          ')" >> "$GITHUB_OUTPUT"
+
+      - name: List applications
+        id: applications
+        uses: ./reusable-workflow/.github/actions/list-applications
+        with:
+          PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
+          DEPLOY_TARGET: ${{ inputs.DEPLOY_TARGET }}
+          IMAGES: ${{ steps.built.outputs.images }}
+          LOCKFILE_APPS: ${{ inputs.LOCKFILE_APPS }}
+
+  lockfiles:
+    name: Lockfile SBOM (${{ matrix.lockfile.path }})
+    needs: applications
+    if: needs.applications.outputs.lockfiles != '[]'
+    runs-on: ${{ inputs.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: ${{ fromJSON(needs.applications.outputs.lockfiles) }}
+    steps:
+      - name: Checkout workflow repository to use composite actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/pimcore-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Check out project repository and submodules
+        uses: ./reusable-workflow/.github/actions/checkout
+        with:
+          PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
+          PROJECT_REPOSITORY_REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          SUBMODULES: ${{ inputs.SUBMODULES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+
+      - name: Generate lockfile SBOM
+        uses: ./reusable-workflow/.github/actions/generate-sbom
+        with:
+          NAME: lockfile-${{ matrix.lockfile.id }}
+          SCAN_TYPE: fs
+          SCAN_REF: ${{ matrix.lockfile.path }}
+          ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
+
+  build:
+    name: Build ${{ matrix.name }} image
+    runs-on: ${{ inputs.RUNNER }}
+    needs: applications
     strategy:
       fail-fast: false
       matrix:
@@ -391,12 +488,6 @@ jobs:
       - name: Install tools for workflows/actions
         uses: ./reusable-workflow/.github/actions/setup-tools
 
-      - name: Compute ref slug
-        id: ref-slug
-        env:
-          REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
-        run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
-
       - name: Set up Docker
         uses: ./reusable-workflow/.github/actions/setup-docker
         with:
@@ -436,30 +527,71 @@ jobs:
           PUSH: false
           LOAD: true
 
+      # Scanned by the scan job, once merged with its application's lockfile SBOMs
       - name: Generate ${{ matrix.name }} image SBOM
-        id: sbom
-        if: matrix.enabled
+        if: matrix.enabled && contains(fromJSON(needs.applications.outputs.image_names), matrix.name)
         uses: ./reusable-workflow/.github/actions/generate-sbom
         with:
           NAME: ${{ matrix.name }}
           SCAN_TYPE: image
           SCAN_REF: ${{ matrix.image_ref || format('{0}:ci-{1}', matrix.name, github.run_id) }}
-          ARTIFACT_SUFFIX: ${{ steps.ref-slug.outputs.slug }}
+          ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
 
-      - name: Scan ${{ matrix.name }} image SBOM
-        if: always()
+  scan:
+    name: Scan ${{ matrix.app }} SBOM
+    runs-on: ${{ inputs.RUNNER }}
+    needs: [applications, lockfiles, build]
+    if: "!cancelled() && needs.applications.result == 'success' && needs.applications.outputs.all != '[]'"
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.applications.outputs.all) }}
+    steps:
+      - name: Checkout workflow repository to use composite actions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/pimcore-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Install jq
+        uses: dcarbone/install-jq-action@4fcb5062d7ce9bc4382d1a352d19ba3ba2c317c1 # v4.0.1
+        with:
+          version: "1.7"
+
+      - name: Download ${{ matrix.app }} image SBOM
+        id: image
+        if: contains(fromJSON(needs.applications.outputs.image_names), matrix.app)
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-${{ matrix.app }}-${{ needs.applications.outputs.slug }}
+
+      - name: Merge ${{ matrix.app }} lockfile SBOMs
+        id: merge
+        if: steps.image.outcome != 'failure'
+        continue-on-error: true
+        uses: ./reusable-workflow/.github/actions/merge-sboms
+        with:
+          SBOM_PATH: sbom-${{ matrix.app }}.cdx.json
+          APP: ${{ matrix.app }}
+          LOCKFILES: ${{ needs.applications.outputs.lockfiles }}
+          ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
+
+      - name: Scan ${{ matrix.app }} SBOM
         uses: ./reusable-workflow/.github/actions/scan-image
         with:
-          NAME: ${{ matrix.name }}
-          SBOM_PATH: ${{ steps.sbom.outputs.SBOM_PATH }}
-          ARTIFACT_SUFFIX: ${{ steps.ref-slug.outputs.slug }}
-          SKIP_SCAN: ${{ !matrix.enabled || job.status != 'success' }}
+          NAME: ${{ matrix.app }}
+          SBOM_PATH: sbom-${{ matrix.app }}.cdx.json
+          ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
+          SKIP_SCAN: ${{ steps.image.outcome == 'failure' || steps.merge.outcome != 'success' }}
           TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
 
   post-scan-report:
     name: Post security scan results to PR
     runs-on: ${{ inputs.RUNNER }}
-    needs: [vulnerability-scan, build]
+    needs: [vulnerability-scan, applications, build, scan]
     if: (success() || failure()) && github.event_name == 'pull_request' && inputs.POST_SCAN_RESULTS_TO_PR
     steps:
       - name: Checkout workflow repository to use composite actions
@@ -476,8 +608,7 @@ jobs:
           NPM_OUTCOME: ${{ needs.vulnerability-scan.outputs.npm-outcome }}
           COMPOSER_OUTCOME: ${{ needs.vulnerability-scan.outputs.composer-outcome }}
           SEMGREP_OUTCOME: ${{ needs.vulnerability-scan.outputs.semgrep-outcome }}
-          INIT: ${{ inputs.INIT }}
-          AGENT_SERVER: ${{ inputs.AGENT_SERVER }}
+          APPLICATIONS: ${{ needs.applications.outputs.all }}
           REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
