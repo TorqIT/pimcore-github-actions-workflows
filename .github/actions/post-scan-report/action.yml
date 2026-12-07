@@ -2,29 +2,31 @@ name: "Post Security Scan Results"
 description: "Posts security scan results as a PR comment, creating or updating an existing comment"
 
 inputs:
-  NPM_OUTCOME:
-    required: true
-    description: "Outcome of the npm vulnerability scan (success/failure/skipped)"
-  COMPOSER_OUTCOME:
-    required: true
-    description: "Outcome of the Composer vulnerability scan (success/failure/skipped)"
   SEMGREP_OUTCOME:
     required: true
     description: "Outcome of the Semgrep SAST scan (success/failure/skipped)"
   APPLICATIONS:
     required: false
     default: "[]"
-    description: "JSON array of the applications whose SBOMs Trivy scanned, one row each"
+    description: "JSON array of the applications whose SBOMs Trivy scanned, one row each (see the list-applications action)"
+  IMAGES:
+    required: false
+    default: "[]"
+    description: "JSON array of the applications' {name, ref, built} images. Findings in images that weren't built don't fail CI"
+  LOCKFILES:
+    required: false
+    default: "[]"
+    description: "JSON array of the applications' {path, app} lockfiles"
+  PROJECT_REPOSITORY:
+    required: false
+    default: ${{ github.repository }}
+    description: "Repository whose name prefixes each application's, as in Dependency-Track"
   REF:
     required: true
     description: "The branch/ref name used in the comment marker for deduplication"
   GITHUB_TOKEN:
     required: true
     description: "GitHub token for posting PR comments (requires pull-requests: write)"
-  PIMCORE_ROOT:
-    required: false
-    default: "."
-    description: "The path (relative to the project's root) in which the Pimcore files exist, used to point at composer.json in ignore instructions"
   TRIVYIGNORE_PATH:
     required: false
     default: ""
@@ -72,20 +74,17 @@ runs:
         # Inputs go through env rather than inline ${{ }} so the script is not
         # evaluated as one expression (GitHub caps those at 21000 chars) and so
         # the branch name in REF cannot inject shell code.
-        NPM_OUTCOME: ${{ inputs.NPM_OUTCOME }}
-        COMPOSER_OUTCOME: ${{ inputs.COMPOSER_OUTCOME }}
         SEMGREP_OUTCOME: ${{ inputs.SEMGREP_OUTCOME }}
         APPLICATIONS: ${{ inputs.APPLICATIONS }}
+        IMAGES: ${{ inputs.IMAGES }}
+        LOCKFILES: ${{ inputs.LOCKFILES }}
+        PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
         REF: ${{ inputs.REF }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
-        PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
         TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
       run: |
-        npm_outcome="$NPM_OUTCOME"
-        composer_outcome="$COMPOSER_OUTCOME"
         semgrep_outcome="$SEMGREP_OUTCOME"
 
-        IGNORE_DOCS_URL="https://github.com/TorqIT/pimcore-github-actions-workflows#ignoring-vulnerabilities"
         ignore_expiry=$(date -u -d '+90 days' +%F)
 
         project_path() {
@@ -139,36 +138,46 @@ runs:
           esac
         }
 
-        # npm audit and composer audit only report; Trivy decides whether dependencies fail CI
         report_only_icon() {
           case "$1" in
             failure) echo "⚠️ Findings (doesn't fail CI)" ;;
+            skipped) echo "⚠️ Skipped (doesn't fail CI)" ;;
             *) status_icon "$1" ;;
           esac
         }
 
+        # Named like their Dependency-Track projects
+        project="${PROJECT_REPOSITORY##*/}"
         mapfile -t trivy_names < <(jq -r '.[]' <<< "$APPLICATIONS")
         trivy_outcomes=()
+        trivy_report_only=()
+        trivy_contents=()
         for name in "${trivy_names[@]}"; do
           trivy_outcomes+=("$(cat "./trivy-results-${name}/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")")
-        done
-
-        labels=("Semgrep SAST")
-        outcomes=("$semgrep_outcome")
-        for i in "${!trivy_names[@]}"; do
-          labels+=("Trivy (${trivy_names[$i]})")
-          outcomes+=("${trivy_outcomes[$i]}")
+          trivy_report_only+=("$(jq --arg name "$name" 'any(.[]; .name == $name and (.built | not))' <<< "$IMAGES")")
+          trivy_contents+=("$(jq -rn --arg name "$name" --argjson images "$IMAGES" --argjson lockfiles "$LOCKFILES" '
+            ($images | map(select(.name == $name)) | first) as $image |
+            [
+              (if $image == null then empty
+               elif $image.built then "Image built from this branch"
+               else "`\($image.ref | sub("@sha256:(?<digest>.{12}).*"; "@sha256:\(.digest)…"))`" end),
+              ($lockfiles[] | select(.app == $name) | "`\(.path)`")
+            ] | join("<br>")
+          ')")
         done
 
         failure_count=0
-        for i in "${!outcomes[@]}"; do
-          if [ "${outcomes[$i]}" = "failure" ] || [ "${outcomes[$i]}" = "skipped" ]; then
+        if [ "$semgrep_outcome" = "failure" ] || [ "$semgrep_outcome" = "skipped" ]; then
+          failure_count=1
+        fi
+        for i in "${!trivy_names[@]}"; do
+          if [ "${trivy_report_only[$i]}" = false ] && { [ "${trivy_outcomes[$i]}" = "failure" ] || [ "${trivy_outcomes[$i]}" = "skipped" ]; }; then
             failure_count=$((failure_count + 1))
           fi
         done
 
         findings_present=false
-        for assessment in ./scan-results/*-assessment.json ./trivy-results-*/trivy-*-assessment.json; do
+        for assessment in ./trivy-results-*/trivy-*-assessment.json; do
           if has_findings "$assessment"; then findings_present=true; fi
         done
 
@@ -191,36 +200,17 @@ runs:
           fi
           echo ""
 
-          echo "| Scan | Status |"
-          echo "|------|--------|"
-          for i in "${!labels[@]}"; do
-            echo "| ${labels[$i]} | $(status_icon "${outcomes[$i]}") |"
-          done
-          echo "| npm audit | $(report_only_icon "$npm_outcome") |"
-          echo "| Composer audit | $(report_only_icon "$composer_outcome") |"
-
-          # Abandoned Composer packages don't fail the build (composer-scan runs
-          # `--abandoned=report`), so surface them here unconditionally rather
-          # than nesting under the failure_count block below.
-          if [ -f "./scan-results/composer-audit.json" ]; then
-            abandoned_rows=$(jq -r '.abandoned // {} | to_entries[] | [.key, (.value // "-")] | @tsv' ./scan-results/composer-audit.json 2>/dev/null || echo "")
-            if [ -n "$abandoned_rows" ]; then
-              abandoned_count=$(echo "$abandoned_rows" | wc -l)
-              echo ""
-              echo "> [!WARNING]"
-              echo "> **$abandoned_count Composer package(s) are abandoned**. These should be migrated when convenient."
-              echo ""
-              echo "| Package | Suggested Replacement |"
-              echo "|---------|------------------------|"
-              while IFS=$'\t' read -r pkg replacement; do
-                if [ "$replacement" = "-" ] || [ -z "$replacement" ]; then
-                  echo "| \`$pkg\` | _none suggested_ |"
-                else
-                  echo "| \`$pkg\` | \`$replacement\` |"
-                fi
-              done <<< "$abandoned_rows"
+          echo "| Scan | Contents | Status |"
+          echo "|------|----------|--------|"
+          echo "| Semgrep SAST | Source code | $(status_icon "$semgrep_outcome") |"
+          for i in "${!trivy_names[@]}"; do
+            if [ "${trivy_report_only[$i]}" = true ]; then
+              status=$(report_only_icon "${trivy_outcomes[$i]}")
+            else
+              status=$(status_icon "${trivy_outcomes[$i]}")
             fi
-          fi
+            echo "| ${project}-${trivy_names[$i]} | ${trivy_contents[$i]} | $status |"
+          done
 
           if [ "$failure_count" -gt 0 ] || [ "$findings_present" = true ]; then
             echo ""
@@ -230,322 +220,6 @@ runs:
             echo ""
             echo "- ❌ **Fails CI:** any CRITICAL or HIGH, and any MEDIUM that is [actively exploited](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (KEV) or [likely to be exploited](https://www.first.org/epss/) (EPSS above 10%)"
             echo "- ⚠️ **Doesn't fail CI:** any other MEDIUM"
-
-            if [ "$npm_outcome" = "failure" ] || has_findings ./scan-results/npm-assessment.json; then
-              echo ""
-              echo "<details>"
-              echo "<summary><strong>npm audit</strong></summary>"
-              echo ""
-              echo "Doesn't fail CI: Trivy checks the same packages in each application's SBOM."
-              echo ""
-              found_any=false
-              npm_assessment=$(assessment_file ./scan-results/npm-assessment.json)
-              for json_file in ./scan-results/npm-raw-*.json; do
-                [ -f "$json_file" ] || continue
-                scan_dir=$(jq -r '._scannedDir // "."' "$json_file" 2>/dev/null || echo ".")
-                dir_slug=$(echo "$scan_dir" | sed 's|^\./||;s|/|__|g')
-                # Read the package list from the file rather than --argjson: with
-                # nested copies included it can exceed Linux's 128 KB per-argument
-                # limit ("Argument list too long"). /dev/null slurps to an empty list.
-                pkgs_file="./scan-results/npm-packages-${dir_slug:-root}.json"
-                jq empty "$pkgs_file" 2>/dev/null || pkgs_file=/dev/null
-                rows=$(jq -r --slurpfile pkgs_in "$pkgs_file" --slurpfile assess "$npm_assessment" "$RISK_JQ"'
-                  def norm(v):
-                    (v // "" | ascii_downcase | ltrimstr("v")) as $s |
-                    ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
-                    ($parts + [0,0,0,0,0,0])[0:6];
-                  def vcmp(a; b):
-                    (norm(a)) as $a | (norm(b)) as $b |
-                    ([range(0;6)] | map($a[.] - $b[.]) | map(select(. != 0)) | first) // 0;
-                  def satisfies(cur; constraint):
-                    if (constraint == "") then true
-                    elif (constraint | startswith(">=")) then vcmp(cur; constraint[2:]) >= 0
-                    elif (constraint | startswith("<=")) then vcmp(cur; constraint[2:]) <= 0
-                    elif (constraint | startswith("!=")) then vcmp(cur; constraint[2:]) != 0
-                    elif (constraint | startswith("==")) then vcmp(cur; constraint[2:]) == 0
-                    elif (constraint | startswith(">")) then vcmp(cur; constraint[1:]) > 0
-                    elif (constraint | startswith("<")) then vcmp(cur; constraint[1:]) < 0
-                    else true
-                    end;
-                  # An inclusive "<=X" bound means X itself is still vulnerable, so
-                  # the real fix is the next version after X, not X verbatim.
-                  def bump_last(v):
-                    (v | [scan("[0-9]+")] | map(tonumber)) as $parts |
-                    if ($parts | length) == 0 then v
-                    else ($parts[:-1] + [$parts[-1] + 1] | map(tostring) | join(".")) end;
-                  def upper_bound(r):
-                    r | map(select(startswith("<"))) |
-                    map(if startswith("<=") then bump_last(.[2:]) else .[1:] end) | first;
-                  # npm ranges OR multiple disjoint windows with " || " and AND
-                  # constraints within a window with a space, e.g.
-                  # "<4.17.11 || >=4.17.20 <4.17.21" (a CVE reintroduced later)
-                  # A segment may also be an npm hyphen range ("X.Y.Z - A.B.C"),
-                  # meaning >=X.Y.Z <=A.B.C, instead of space-separated operators.
-                  def npm_ranges(affected):
-                    (affected // "" | split("||") | map(
-                        gsub("^[ \t]+|[ \t]+$"; "") as $seg |
-                        ($seg | split(" - ")) as $parts |
-                        if ($parts | length) == 2 then [">=" + $parts[0], "<=" + $parts[1]]
-                        else ($seg | split(" ") | map(select(. != "")))
-                        end
-                      )
-                    );
-                  def fix_for(cur; affected):
-                    (npm_ranges(affected)) as $ranges |
-                    ($ranges | map(select(. as $r | $r | map(satisfies(cur; .)) | all))) as $matching |
-                    ($matching | map(upper_bound(.)) | map(select(. != null))) as $matchfixes |
-                    if ($matchfixes | length) > 0 then
-                      ($matchfixes | sort_by(norm(.)) | first)
-                    else
-                      ($ranges | map(upper_bound(.)) | map(select(. != null))) as $allfixes |
-                      if ($allfixes | length) > 0 then ($allfixes | sort_by(norm(.)) | last) else null end
-                    end;
-                  # A package flagged only because a dependency is vulnerable has
-                  # package names (not advisory objects) in .via, so follow that
-                  # chain down to the advisories that actually caused it.
-                  def root_advisories($vulns; $name; $seen):
-                    if ($seen | any(. == $name)) then []
-                    else
-                      ($vulns[$name].via // []) |
-                      map(if type == "object" then [.url // empty]
-                          else root_advisories($vulns; .; $seen + [$name]) end) |
-                      add // []
-                    end;
-                  # npm can report fixAvailable: true for a package flagged only via a
-                  # dependency even when that dependency can only be fixed by a
-                  # (possibly major) upgrade elsewhere, so take the concrete fix from
-                  # further down the chain when there is one.
-                  def chain_fixes($vulns; $name; $seen):
-                    if ($seen | any(. == $name)) then []
-                    else
-                      ($vulns[$name].via // []) | map(select(type == "string")) |
-                      map(. as $dep | $vulns[$dep].fixAvailable as $f |
-                          if ($f | type) == "object" then [$f]
-                          else chain_fixes($vulns; $dep; $seen + [$name]) end) |
-                      add // []
-                    end;
-                  # Packages are keyed by lockfile path so nested copies (e.g.
-                  # node_modules/a/node_modules/semver) resolve to the version npm
-                  # actually flagged, not the hoisted top-level one. Entries without
-                  # a path (older scan artifacts) fall back to a lookup by name.
-                  (($pkgs_in[0] // []) | map(select(.path) | {(.path): .version}) | add // {}) as $by_path |
-                  (($pkgs_in[0] // []) | map(select((.path // ("node_modules/" + .name)) == ("node_modules/" + .name)) | {(.name): .version}) | add // {}) as $versions |
-                  (._excepted // []) as $excepted |
-                  (.vulnerabilities // {}) as $vulns |
-                  # Every installed version of a vulnerable package, lowest first.
-                  def installed($name):
-                    ([$vulns[$name].nodes // [] | .[] | $by_path[.] // empty] | unique | sort_by(norm(.))) as $found |
-                    if ($found | length) > 0 then $found else [$versions[$name] // "unknown"] end;
-                  [$vulns | to_entries[] |
-                  select((.value.severity == "moderate" or .value.severity == "high" or .value.severity == "critical") and (.value.fixAvailable != false)) |
-                  # Hide packages flagged only by advisories excepted in the project .nsprc.
-                  select((root_advisories($vulns; .key; []) | unique) as $advisories |
-                    ($advisories | length) == 0 or ($advisories - $excepted | length) > 0) |
-                  installed(.key) as $installed |
-                  # The lowest installed copy is the one furthest from a fix.
-                  $installed[0] as $current_ver |
-                  # fixAvailable.version is what `npm audit fix` would install
-                  # (usually the latest release), not the lowest patched version,
-                  # so derive the minimum fix from each direct advisory range. A fix
-                  # must clear every advisory, hence the highest of the per-advisory fixes.
-                  ([.value.via // [] | .[] | select(type == "object") | fix_for($current_ver; .range // "")] |
-                    map(select(. != null)) | sort_by(norm(.)) | last) as $patched |
-                  (if (.value.fixAvailable | type) == "object" then .value.fixAvailable
-                   else (chain_fixes($vulns; .key; []) | sort_by(.isSemVerMajor | not) | first) // .value.fixAvailable
-                   end) as $fa |
-                  # npm sometimes "fixes" by downgrading a package to a release that
-                  # predates the vulnerable dependency (e.g. the only version without
-                  # it). Never suggest that: drop that target and point at the patched
-                  # version of the vulnerable package itself, applied via `overrides`.
-                  (($fa | type) == "object" and
-                    (installed($fa.name) | last) as $fa_installed |
-                    $fa_installed != "unknown" and vcmp($fa.version; $fa_installed) < 0) as $downgrade |
-                  (if $downgrade then null else $fa end) as $fa |
-                  # Patched version of each vulnerable dependency (from its own
-                  # advisories), for rows flagged only via those dependencies.
-                  ([.value.via // [] | .[] | select(type == "string")] | unique | map(
-                     . as $dep | (installed($dep)[0]) as $dep_ver |
-                     {name: $dep, fix: ([$vulns[$dep].via // [] | .[] | select(type == "object") | fix_for($dep_ver; .range // "")] |
-                       map(select(. != null)) | sort_by(norm(.)) | last)}
-                   )) as $dep_fixes |
-                  risk(root_advisories($vulns; .key; []) | unique | map(split("/") | last)) as $risk |
-                  [
-                    .key,
-                    marked(if .value.severity == "moderate" then "MEDIUM" else (.value.severity | ascii_upcase) end; {blocking: false}),
-                    ($installed | join(", ")),
-                    (if ($fa | type) == "object" and $fa.name != .key then ("via " + $fa.name + "@" + $fa.version)
-                     elif $patched != null then $patched
-                     elif ($fa | type) == "object" then $fa.version
-                     else
-                       ($dep_fixes | map(if .fix != null then (.name + "@" + .fix) else .name end)) as $deps |
-                       (if ($deps | length) > 0 then ("via " + ($deps | join(", "))) else "-" end)
-                     end),
-                    (if $downgrade then "override"
-                     elif ($fa | type) == "object" and $fa.isSemVerMajor then "force"
-                     else "auto" end),
-                    (root_advisories($vulns; .key; []) | unique | if length > 0 then join(" ") else "-" end),
-                    # For downgrade rows: the overrides entry to add, and the rejected npm target.
-                    (if $downgrade then
-                       ((if $patched != null then [{name: .key, fix: $patched}] else $dep_fixes end) |
-                         map(select(.fix != null) | {(.name): ("^" + .fix)}) | add // {} |
-                         if length > 0 then tojson else "-" end)
-                     else "-" end),
-                    (if $downgrade then (.value.fixAvailable.name // (chain_fixes($vulns; .key; []) | first | .name)) +
-                       "@" + (.value.fixAvailable.version // (chain_fixes($vulns; .key; []) | first | .version))
-                     else "-" end),
-                    $risk.kev,
-                    $risk.epss
-                  ]] |
-                  sort_by(.[1] | startswith("⚠️")) | .[] |
-                  @tsv
-                ' "$json_file" 2>/dev/null || echo "")
-                [ -z "$rows" ] && continue
-                found_any=true
-                echo "**\`$scan_dir\`**"
-                echo ""
-                echo "| Package | Severity | Installed | Fix ≥ | Advisory | KEV | EPSS | Command |"
-                echo "|---------|----------|-----------|-------|----------|-----|------|---------|"
-                while IFS=$'\t' read -r pkg severity installed fix_ver fix_type advisory_urls override downgrade_target kev epss; do
-                  if [ "$fix_type" = "override" ] && [ "$override" != "-" ]; then
-                    cmd="Add \`\"overrides\": $override\` to package.json _(\`npm audit fix --force\` would downgrade to \`$downgrade_target\`)_"
-                  elif [ "$fix_type" = "override" ]; then
-                    cmd="_No fixed release yet (\`npm audit fix --force\` would downgrade to \`$downgrade_target\`)_"
-                  elif [ "$fix_type" = "force" ]; then
-                    cmd="\`npm audit fix --force --prefix $scan_dir\` _(may introduce breaking changes)_"
-                  else
-                    cmd="\`npm audit fix --prefix $scan_dir\`"
-                  fi
-                  # Cap the links so a package with dozens of advisories doesn't
-                  # blow up the row (and the comment size limit).
-                  advisory_col="-"
-                  if [ "$advisory_urls" != "-" ] && [ -n "$advisory_urls" ]; then
-                    advisory_col=""
-                    advisory_total=$(wc -w <<< "$advisory_urls")
-                    for advisory_url in $(tr ' ' '\n' <<< "$advisory_urls" | head -n 3); do
-                      advisory_id=$(basename "$advisory_url")
-                      advisory_col="${advisory_col:+$advisory_col, }[$advisory_id]($advisory_url)"
-                    done
-                    if [ "$advisory_total" -gt 3 ]; then
-                      advisory_col="$advisory_col _+$((advisory_total - 3)) more_"
-                    fi
-                  fi
-                  echo "| \`$pkg\` | $severity | \`$installed\` | \`$fix_ver\` | $advisory_col | $kev | $epss | $cmd |"
-                done <<< "$rows"
-                echo ""
-              done
-              if [ "$found_any" = false ]; then
-                echo "Could not parse detailed results — refer to the [action logs]($LOGS_URL)."
-                echo ""
-              fi
-              echo "</details>"
-              echo ""
-            fi
-
-            if [ "$composer_outcome" = "failure" ] || has_findings ./scan-results/composer-assessment.json; then
-              echo ""
-              echo "<details>"
-              echo "<summary><strong>Composer audit</strong></summary>"
-              echo ""
-              echo "Doesn't fail CI: Trivy checks the same packages in each application's SBOM."
-              echo ""
-              install_exit_code=$(cat ./scan-results/composer-install-exit.txt 2>/dev/null || echo "0")
-              if [ "$install_exit_code" != "0" ]; then
-                echo "**\`composer install\` failed — see the install output below or the [action logs]($LOGS_URL) for details.**"
-                echo ""
-                echo "<details>"
-                echo "<summary>Install output</summary>"
-                echo ""
-                echo '```'
-                tail -c 4000 ./scan-results/composer-audit.txt 2>/dev/null || echo "(no output captured)"
-                echo '```'
-                echo ""
-                echo "</details>"
-                echo ""
-              elif [ -f "./scan-results/composer-audit.json" ] && jq empty ./scan-results/composer-audit.json 2>/dev/null; then
-                # Read from the file rather than --argjson (see the npm section).
-                pkgs_file="./scan-results/composer-packages.json"
-                jq empty "$pkgs_file" 2>/dev/null || pkgs_file=/dev/null
-                rows=$(jq -r --slurpfile pkgs_in "$pkgs_file" --slurpfile assess "$(assessment_file ./scan-results/composer-assessment.json)" "$RISK_JQ"'
-                  def norm(v):
-                    (v // "" | ascii_downcase | ltrimstr("v")) as $s |
-                    ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
-                    ($parts + [0,0,0,0,0,0])[0:6];
-                  def vcmp(a; b):
-                    (norm(a)) as $a | (norm(b)) as $b |
-                    ([range(0;6)] | map($a[.] - $b[.]) | map(select(. != 0)) | first) // 0;
-                  def satisfies(cur; constraint):
-                    if (constraint == "") then true
-                    elif (constraint | startswith(">=")) then vcmp(cur; constraint[2:]) >= 0
-                    elif (constraint | startswith("<=")) then vcmp(cur; constraint[2:]) <= 0
-                    elif (constraint | startswith("!=")) then vcmp(cur; constraint[2:]) != 0
-                    elif (constraint | startswith("==")) then vcmp(cur; constraint[2:]) == 0
-                    elif (constraint | startswith(">")) then vcmp(cur; constraint[1:]) > 0
-                    elif (constraint | startswith("<")) then vcmp(cur; constraint[1:]) < 0
-                    else true
-                    end;
-                  # An inclusive "<=X" bound means X itself is still vulnerable, so
-                  # the real fix is the next version after X, not X verbatim.
-                  def bump_last(v):
-                    (v | [scan("[0-9]+")] | map(tonumber)) as $parts |
-                    if ($parts | length) == 0 then v
-                    else ($parts[:-1] + [$parts[-1] + 1] | map(tostring) | join(".")) end;
-                  def upper_bound(r):
-                    r | map(select(startswith("<"))) |
-                    map(if startswith("<=") then bump_last(.[2:]) else .[1:] end) | first;
-                  # Pick the upper bound of whichever disjoint range (affectedVersions is
-                  # "|"-separated, since a package can have separate vulnerable windows,
-                  # e.g. a CVE reintroduced in a later series) the installed version falls
-                  # into, so the displayed fix is always > installed. Falls back to the
-                  # highest upper bound across all ranges only when none match.
-                  def fix_for(cur; affected):
-                    (affected // "" | split("|") | map(split(",") | map(select(. != "")))) as $ranges |
-                    ($ranges | map(select(. as $r | $r | map(satisfies(cur; .)) | all))) as $matching |
-                    ($matching | map(upper_bound(.)) | map(select(. != null))) as $matchfixes |
-                    if ($matchfixes | length) > 0 then
-                      ($matchfixes | sort_by(norm(.)) | first)
-                    else
-                      ($ranges | map(upper_bound(.)) | map(select(. != null))) as $allfixes |
-                      if ($allfixes | length) > 0 then ($allfixes | sort_by(norm(.)) | last) else null end
-                    end;
-                  (($pkgs_in[0] // []) | map({(.name): .version}) | add // {}) as $versions |
-                  [.advisories // {} | to_entries[] |
-                  .key as $pkg |
-                  ($versions[$pkg] // "unknown") as $current_ver |
-                  .value[] |
-                  select(.ignored != true and ((.severity // "") | IN("critical", "high", "medium"))) |
-                  risk([.advisoryId]) as $risk |
-                  [$pkg, marked(.severity | ascii_upcase; {blocking: false}), $current_ver,
-                   (fix_for($current_ver; .affectedVersions) // .affectedVersions // ""),
-                   (.advisoryId // "-"), (.link // "-"), (.cve // "-"), $risk.kev, $risk.epss]] |
-                  sort_by(.[1] | startswith("⚠️")) | .[] |
-                  @tsv
-                ' ./scan-results/composer-audit.json 2>/dev/null || echo "")
-                if [ -n "$rows" ]; then
-                  echo "| Package | Severity | Installed | Fix ≥ | Advisory | KEV | EPSS | Command |"
-                  echo "|---------|----------|-----------|-------|----------|-----|------|---------|"
-                  while IFS=$'\t' read -r pkg severity current_ver fix_ver advisory link cve kev epss; do
-                    if [ "$link" != "-" ] && [ -n "$link" ]; then
-                      advisory_col="[$advisory]($link)"
-                    else
-                      advisory_col="$advisory"
-                    fi
-                    if [ "$cve" != "-" ] && [ -n "$cve" ]; then
-                      advisory_col="$advisory_col / [$cve](https://nvd.nist.gov/vuln/detail/$cve)"
-                    fi
-                    echo "| \`$pkg\` | $severity | \`$current_ver\` | \`$fix_ver\` | $advisory_col | $kev | $epss | \`composer update $pkg\` |"
-                  done <<< "$rows"
-                  echo ""
-                else
-                  echo "No CRITICAL, HIGH or MEDIUM advisories found — refer to the [action logs]($LOGS_URL) for lower-severity findings."
-                  echo ""
-                fi
-              else
-                echo "Could not parse detailed results — refer to the [action logs]($LOGS_URL)."
-                echo ""
-              fi
-              echo "</details>"
-              echo ""
-            fi
 
             if [ "$semgrep_outcome" = "failure" ]; then
               echo ""
@@ -590,19 +264,25 @@ runs:
             trivy_ignore_id=""
             for j in "${!trivy_names[@]}"; do
               name="${trivy_names[$j]}"
-              label="Trivy (${name})"
+              label="${project}-${name}"
               t_outcome="${trivy_outcomes[$j]}"
+              t_report_only="${trivy_report_only[$j]}"
               if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ] || has_findings "./trivy-results-${name}/trivy-${name}-assessment.json"; then
                 echo ""
                 echo "<details>"
                 echo "<summary><strong>$label</strong></summary>"
                 echo ""
                 if [ "$t_outcome" = "skipped" ]; then
-                  echo "The Trivy scan was skipped because this application's SBOM couldn't be built (an image build or lockfile SBOM failed). Refer to the [action logs]($LOGS_URL) for details."
+                  echo "The Trivy scan was skipped because this application's SBOM couldn't be generated (an image build or pull, or a lockfile SBOM, failed). Refer to the [action logs]($LOGS_URL) for details."
+                  echo ""
+                elif [ "$t_report_only" = true ]; then
+                  echo "Doesn't fail CI: this project doesn't build this image. Its fixes come from upstream, through a newer digest or tag in the Compose file."
                   echo ""
                 else
                   echo "Fix OS packages in the Dockerfile, and Composer or npm packages in their lockfile. Location shows where each package was found."
                   echo ""
+                fi
+                if [ "$t_outcome" != "skipped" ]; then
                   trivy_json="./trivy-results-${name}/trivy-${name}.json"
                   trivy_failed=true
                   if [ -z "$trivy_ignore_id" ]; then
@@ -610,7 +290,7 @@ runs:
                   fi
                   rows=""
                   if jq empty "$trivy_json" 2>/dev/null; then
-                    rows=$(jq -r --slurpfile assess "$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")" "$RISK_JQ"'
+                    rows=$(jq -r --argjson report_only "$t_report_only" --slurpfile assess "$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")" "$RISK_JQ"'
                     def norm(v):
                       (v // "" | ascii_downcase | ltrimstr("v")) as $s |
                       ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
@@ -640,7 +320,7 @@ runs:
                       (unique_by(.VulnerabilityID)) as $vulns |
                       risk($ids) as $risk |
                       {
-                        blocking: $risk.blocking,
+                        blocking: ($risk.blocking and ($report_only | not)),
                         kev: $risk.kev,
                         epss: $risk.epss,
                         pkg: .[0].PkgName,

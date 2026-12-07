@@ -65,7 +65,7 @@ on:
         default: ""
         description: >-
           Docker Compose files the project deploys with, relative to the repository root and separated by spaces or
-          newlines. Each service with an image is added to IMAGES, named after the service
+          newlines. Each service with an image is an application, named after the service; IMAGES is then ignored
       COMPOSE_ENV_FILE:
         required: false
         type: string
@@ -258,42 +258,19 @@ jobs:
           path: reusable-workflow
           fetch-depth: 1
 
-      - name: Log in to ${{ inputs.REGISTRY }}
-        if: startsWith(matrix.image.ref, inputs.REGISTRY)
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ inputs.REGISTRY }}
-          username: ${{ inputs.REGISTRY_USERNAME || github.actor }}
-          password: ${{ secrets.REGISTRY_PASSWORD || secrets.TORQ_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-
-      # Scans by digest so the SBOM and the image-digest property describe the same image, even if a tag moves
-      - name: Resolve image digest
-        id: digest
-        env:
-          REF: ${{ matrix.image.ref }}
-        run: |
-          if ! manifest=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}'); then
-            echo "::warning::Skipping ${REF}: no registry has it (an image built on the server can't be SBOMed here)"
-            exit 0
-          fi
-          digest=$(jq -r .digest <<< "$manifest")
-          repo=${REF%%@*}
-          if [[ ${repo##*/} == *:* ]]; then repo=${repo%:*}; fi
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
-          echo "$REF -> $repo@$digest"
-
       - name: Generate image SBOM
-        if: steps.digest.outputs.ref
-        uses: ./reusable-workflow/.github/actions/generate-sbom
+        id: sbom
+        uses: ./reusable-workflow/.github/actions/pull-image-sbom
         with:
           NAME: ${{ matrix.image.name }}
-          SCAN_TYPE: image
-          SCAN_REF: ${{ steps.digest.outputs.ref }}
+          REF: ${{ matrix.image.ref }}
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
+          REGISTRY: ${{ inputs.REGISTRY }}
+          REGISTRY_USERNAME: ${{ inputs.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || secrets.TORQ_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Merge the image's lockfile SBOMs
-        if: steps.digest.outputs.ref
+        if: steps.sbom.outputs.DIGEST
         id: merge
         uses: ./reusable-workflow/.github/actions/merge-sboms
         with:
@@ -303,7 +280,7 @@ jobs:
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
       - name: Upload image SBOM to DT
-        if: steps.digest.outputs.ref
+        if: steps.sbom.outputs.DIGEST
         uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
         with:
           DT_URL: ${{ inputs.DT_URL }}
@@ -314,7 +291,7 @@ jobs:
           TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},image"
           PROPERTIES: |
             commit-sha=${{ needs.prepare.outputs.sha }}
-            image-digest=${{ steps.digest.outputs.digest }}
+            image-digest=${{ steps.sbom.outputs.DIGEST }}
             lockfiles=${{ steps.merge.outputs.LOCKFILE_PATHS }}
             deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 

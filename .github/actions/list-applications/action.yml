@@ -15,15 +15,19 @@ inputs:
   IMAGES:
     required: false
     default: "[]"
-    description: "JSON array of images: refs, or {name, ref} objects. name defaults to the last part of the ref without its tag. Ignored on targets that don't deploy images"
+    description: "JSON array of the images the project deploys: refs, or {name, ref} objects. name defaults to the last part of the ref without its tag. Ignored on targets that don't deploy images, and when COMPOSE_FILES are given"
   COMPOSE_FILES:
     required: false
     default: ""
-    description: "Docker Compose files, relative to the repository root and separated by spaces or newlines. Each service with an image is added to IMAGES, named after the service"
+    description: "Docker Compose files the project deploys with, relative to the repository root and separated by spaces or newlines. Each service with an image is an application, named after the service. Ignored on targets that don't deploy images"
   COMPOSE_ENV_FILE:
     required: false
     default: ""
     description: "Env file Compose interpolates COMPOSE_FILES with"
+  BUILT_IMAGES:
+    required: false
+    default: "[]"
+    description: "JSON array of the names of images the caller builds from the project itself (CI does); every other image is pulled"
   LOCKFILES_APP:
     required: false
     default: "php"
@@ -37,11 +41,17 @@ outputs:
     description: "Resolved deploy target"
     value: ${{ steps.detect.outputs.TARGET }}
   IMAGES:
-    description: "JSON array of {name, ref} images"
+    description: "JSON array of {name, ref, built} images, one per application that runs as an image"
     value: ${{ steps.images.outputs.images }}
   IMAGE_NAMES:
     description: "JSON array of the images' names"
     value: ${{ steps.images.outputs.names }}
+  BUILT:
+    description: "JSON array of the names of the images in BUILT_IMAGES that the project runs"
+    value: ${{ steps.images.outputs.built }}
+  PULLED:
+    description: "JSON array of {name, ref} images the caller doesn't build, to pull from their registry"
+    value: ${{ steps.images.outputs.pulled }}
   LOCKFILES:
     description: "JSON array of {path, folder, id, app} lockfiles (see the find-lockfiles action)"
     value: ${{ steps.assign.outputs.lockfiles }}
@@ -67,27 +77,37 @@ runs:
       shell: bash
       env:
         IMAGES: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGES || '[]' }}
-        COMPOSE_FILES: ${{ inputs.COMPOSE_FILES }}
+        COMPOSE_FILES: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.COMPOSE_FILES || '' }}
         COMPOSE_ENV_FILE: ${{ inputs.COMPOSE_ENV_FILE }}
+        BUILT_IMAGES: ${{ inputs.BUILT_IMAGES }}
+        TARGET: ${{ steps.detect.outputs.TARGET }}
       run: |
         set -euo pipefail
-        compose='[]'
         read -ra files <<< "$(tr '\n' ' ' <<< "$COMPOSE_FILES")"
+        if [ ${#files[@]} -eq 0 ] && [ "$TARGET" = vm-docker-compose ]; then
+          echo "::warning::No COMPOSE_FILES given, so only these images are listed, not every service the project runs"
+        fi
         if [ ${#files[@]} -gt 0 ]; then
           args=()
           for file in "${files[@]}"; do args+=(-f "$file"); done
-          if [ -n "$COMPOSE_ENV_FILE" ]; then args+=(--env-file "$COMPOSE_ENV_FILE"); fi
-          compose=$(docker compose "${args[@]}" config --format json |
-            jq -c '.services | to_entries | map(select(.value.image) | {name: .key, ref: .value.image})')
+          if [ -f "$COMPOSE_ENV_FILE" ]; then
+            args+=(--env-file "$COMPOSE_ENV_FILE")
+          elif [ -n "$COMPOSE_ENV_FILE" ]; then
+            echo "::warning::$COMPOSE_ENV_FILE doesn't exist, so image refs that use its variables are incomplete"
+          fi
+          config=$(docker compose "${args[@]}" config --format json)
+          IMAGES=$(jq -c '.services | to_entries | map(select(.value.image) | {name: .key, ref: .value.image})' <<< "$config")
         fi
 
-        images=$(jq -c --argjson compose "$compose" '
-          map(if type == "string" then {ref: .} else . end | .name //= (.ref | sub(".*/"; "") | sub("[:@].*"; ""))) +
-          $compose | unique_by(.name)
+        images=$(jq -c --argjson built "$BUILT_IMAGES" '
+          map(if type == "string" then {ref: .} else . end | .name //= (.ref | sub(".*/"; "") | sub("[:@].*"; ""))) |
+          unique_by(.name) | map(. + {built: (.name as $name | $built | index($name) != null)})
         ' <<< "$IMAGES")
-        jq -r '.[] | "\(.name): \(.ref)"' <<< "$images"
+        jq -r '.[] | "\(.name): \(if .built then "built" else .ref end)"' <<< "$images"
         echo "images=$images" >> "$GITHUB_OUTPUT"
         echo "names=$(jq -c 'map(.name)' <<< "$images")" >> "$GITHUB_OUTPUT"
+        echo "built=$(jq -c 'map(select(.built) | .name)' <<< "$images")" >> "$GITHUB_OUTPUT"
+        echo "pulled=$(jq -c 'map(select(.built | not) | {name, ref})' <<< "$images")" >> "$GITHUB_OUTPUT"
 
     - name: Find lockfiles
       id: lockfiles

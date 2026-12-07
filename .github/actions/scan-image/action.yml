@@ -1,5 +1,5 @@
 name: "Scan image"
-description: "Scans a built Docker image's SBOM with Trivy for fixable CRITICAL, HIGH and MEDIUM vulnerabilities, prints the results and uploads them as an artifact for the scan report. Fails on CRITICAL or HIGH, or MEDIUM in KEV or with EPSS > 10%"
+description: "Scans an application's SBOM with Trivy for fixable CRITICAL, HIGH and MEDIUM vulnerabilities, prints the results and uploads them as an artifact for the scan report. Fails on CRITICAL or HIGH, or MEDIUM in KEV or with EPSS > 10%, unless BLOCKING is 'false'"
 inputs:
   NAME:
     required: true
@@ -18,6 +18,10 @@ inputs:
     required: false
     default: ""
     description: "Path to .trivyignore.yaml file (e.g. ./.trivyignore.yaml)"
+  BLOCKING:
+    required: false
+    default: "true"
+    description: "When 'false', record and report the findings without failing the job"
 
 runs:
   using: "composite"
@@ -91,10 +95,10 @@ runs:
         if-no-files-found: ignore
 
     - name: Fail if Trivy found vulnerabilities that fail CI
-      if: steps.outcome.outputs.OUTCOME == 'failure'
+      if: steps.outcome.outputs.OUTCOME == 'failure' && inputs.BLOCKING != 'false'
       shell: bash
       env:
         NAME: ${{ inputs.NAME }}
       run: |
-        echo "Trivy found vulnerabilities in the $NAME image that fail CI (CRITICAL, HIGH, or MEDIUM in KEV or with EPSS > 10%), or could not scan it"
+        echo "Trivy found vulnerabilities in $NAME that fail CI (CRITICAL, HIGH, or MEDIUM in KEV or with EPSS > 10%), or could not scan it"
         exit 1
