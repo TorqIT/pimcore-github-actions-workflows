@@ -8,11 +8,7 @@ inputs:
   APPLICATIONS:
     required: false
     default: "[]"
-    description: "JSON array of the applications whose SBOMs Trivy scanned, one row each (see the list-applications action)"
-  IMAGES:
-    required: false
-    default: "[]"
-    description: "JSON array of the applications' {name, ref, built} images. Findings in images that weren't built don't fail CI"
+    description: "JSON array of the {name, image} applications whose SBOMs Trivy scanned, one row each (see the list-applications action)"
   LOCKFILES:
     required: false
     default: "[]"
@@ -76,7 +72,6 @@ runs:
         # the branch name in REF cannot inject shell code.
         SEMGREP_OUTCOME: ${{ inputs.SEMGREP_OUTCOME }}
         APPLICATIONS: ${{ inputs.APPLICATIONS }}
-        IMAGES: ${{ inputs.IMAGES }}
         LOCKFILES: ${{ inputs.LOCKFILES }}
         PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
         REF: ${{ inputs.REF }}
@@ -138,32 +133,19 @@ runs:
           esac
         }
 
-        report_only_icon() {
-          case "$1" in
-            failure) echo "⚠️ Findings (doesn't fail CI)" ;;
-            skipped) echo "⚠️ Skipped (doesn't fail CI)" ;;
-            *) status_icon "$1" ;;
-          esac
-        }
-
         # Named like their Dependency-Track projects
         project="${PROJECT_REPOSITORY##*/}"
-        mapfile -t trivy_names < <(jq -r '.[]' <<< "$APPLICATIONS")
+        mapfile -t trivy_names < <(jq -r '.[].name' <<< "$APPLICATIONS")
         trivy_outcomes=()
-        trivy_report_only=()
         trivy_contents=()
         for name in "${trivy_names[@]}"; do
           trivy_outcomes+=("$(cat "./trivy-results-${name}/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")")
-          trivy_report_only+=("$(jq --arg name "$name" 'any(.[]; .name == $name and (.built | not))' <<< "$IMAGES")")
-          trivy_contents+=("$(jq -rn --arg name "$name" --argjson images "$IMAGES" --argjson lockfiles "$LOCKFILES" '
-            ($images | map(select(.name == $name)) | first) as $image |
+          trivy_contents+=("$(jq -r --arg name "$name" --argjson lockfiles "$LOCKFILES" '
             [
-              (if $image == null then empty
-               elif $image.built then "Image built from this branch"
-               else "`\($image.ref | sub("@sha256:(?<digest>.{12}).*"; "@sha256:\(.digest)…"))`" end),
+              (.[] | select(.name == $name and .image != "") | "Docker image"),
               ($lockfiles[] | select(.app == $name) | "`\(.path)`")
             ] | join("<br>")
-          ')")
+          ' <<< "$APPLICATIONS")")
         done
 
         failure_count=0
@@ -171,7 +153,7 @@ runs:
           failure_count=1
         fi
         for i in "${!trivy_names[@]}"; do
-          if [ "${trivy_report_only[$i]}" = false ] && { [ "${trivy_outcomes[$i]}" = "failure" ] || [ "${trivy_outcomes[$i]}" = "skipped" ]; }; then
+          if [ "${trivy_outcomes[$i]}" = "failure" ] || [ "${trivy_outcomes[$i]}" = "skipped" ]; then
             failure_count=$((failure_count + 1))
           fi
         done
@@ -204,12 +186,7 @@ runs:
           echo "|------|----------|--------|"
           echo "| Semgrep SAST | Source code | $(status_icon "$semgrep_outcome") |"
           for i in "${!trivy_names[@]}"; do
-            if [ "${trivy_report_only[$i]}" = true ]; then
-              status=$(report_only_icon "${trivy_outcomes[$i]}")
-            else
-              status=$(status_icon "${trivy_outcomes[$i]}")
-            fi
-            echo "| ${project}-${trivy_names[$i]} | ${trivy_contents[$i]} | $status |"
+            echo "| ${project}-${trivy_names[$i]} | ${trivy_contents[$i]} | $(status_icon "${trivy_outcomes[$i]}") |"
           done
 
           if [ "$failure_count" -gt 0 ] || [ "$findings_present" = true ]; then
@@ -266,23 +243,17 @@ runs:
               name="${trivy_names[$j]}"
               label="${project}-${name}"
               t_outcome="${trivy_outcomes[$j]}"
-              t_report_only="${trivy_report_only[$j]}"
               if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ] || has_findings "./trivy-results-${name}/trivy-${name}-assessment.json"; then
                 echo ""
                 echo "<details>"
                 echo "<summary><strong>$label</strong></summary>"
                 echo ""
                 if [ "$t_outcome" = "skipped" ]; then
-                  echo "The Trivy scan was skipped because this application's SBOM couldn't be generated (an image build or pull, or a lockfile SBOM, failed). Refer to the [action logs]($LOGS_URL) for details."
-                  echo ""
-                elif [ "$t_report_only" = true ]; then
-                  echo "Doesn't fail CI: this project doesn't build this image. Its fixes come from upstream, through a newer digest or tag in the Compose file."
+                  echo "The Trivy scan was skipped because this application's SBOM couldn't be generated (an image build or a lockfile SBOM failed). Refer to the [action logs]($LOGS_URL) for details."
                   echo ""
                 else
                   echo "Fix OS packages in the Dockerfile, and Composer or npm packages in their lockfile. Location shows where each package was found."
                   echo ""
-                fi
-                if [ "$t_outcome" != "skipped" ]; then
                   trivy_json="./trivy-results-${name}/trivy-${name}.json"
                   trivy_failed=true
                   if [ -z "$trivy_ignore_id" ]; then
@@ -290,7 +261,7 @@ runs:
                   fi
                   rows=""
                   if jq empty "$trivy_json" 2>/dev/null; then
-                    rows=$(jq -r --argjson report_only "$t_report_only" --slurpfile assess "$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")" "$RISK_JQ"'
+                    rows=$(jq -r --slurpfile assess "$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")" "$RISK_JQ"'
                     def norm(v):
                       (v // "" | ascii_downcase | ltrimstr("v")) as $s |
                       ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
@@ -320,7 +291,7 @@ runs:
                       (unique_by(.VulnerabilityID)) as $vulns |
                       risk($ids) as $risk |
                       {
-                        blocking: ($risk.blocking and ($report_only | not)),
+                        blocking: $risk.blocking,
                         kev: $risk.kev,
                         epss: $risk.epss,
                         pkg: .[0].PkgName,

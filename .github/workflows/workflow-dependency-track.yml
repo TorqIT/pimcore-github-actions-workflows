@@ -1,21 +1,18 @@
-# Generate SBOMs appropriate to how a Pimcore project deploys, and sync them to Dependency-Track.
-# Reusable; works regardless of deploy method, and for projects that do NOT use our deploy workflows.
+# Generates an SBOM for each application a project runs (see the list-applications action) and uploads it to
+# Dependency-Track, one project per application.
 # (Shopware inherits this via its fork of this repo.)
 #
-# Standalone caller (run at deploy time, once deployed image refs are known):
+# Caller (after a deploy, with the refs of the images it deployed; leave IMAGES out on Upsun):
 #   jobs:
 #     sbom:
 #       uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/workflow-dependency-track.yml@v7
 #       permissions:
 #         contents: read
-#         packages: read        # if pulling image SBOM targets from ghcr
+#         packages: read        # if pulling images from ghcr
 #       with:
 #         CLIENT: ECCO
 #         ENVIRONMENT: production
-#         # DEPLOY_TARGET: upsun                 # optional; auto-detected if omitted
-#         # IMAGES: '["ghcr.io/ecco/php:sha-abc","ghcr.io/ecco/supervisord:sha-abc"]'
-#         # COMPOSE_FILES: docker-compose.yaml docker-compose.prod.yaml  # Compose VMs: SBOM every service
-#         # LOCKFILE_APPS: '{"bundles/acme-bundle/mcp": "mcp-server"}'   # optional; see the input
+#         IMAGES: '[{"name": "php", "ref": "ghcr.io/ecco/php:123"}, {"name": "supervisord", "ref": "ghcr.io/ecco/supervisord:123"}]'
 #       secrets:
 #         DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
 
@@ -32,11 +29,6 @@ on:
         required: true
         type: string
         description: "Deployed environment (e.g. production): the version of each Dependency-Track project, so each deploy replaces that environment's inventory"
-      DEPLOY_TARGET:
-        required: false
-        type: string
-        default: ""
-        description: "Override detection: upsun | azure-container-apps | vm-docker-compose | other"
       PROJECT_REPOSITORY:
         required: false
         type: string
@@ -56,21 +48,8 @@ on:
         type: string
         default: "[]"
         description: >-
-          JSON array of deployed images to SBOM, each one an application (empty for PaaS targets): refs, or
-          {name, ref} objects. name defaults to the last part of the ref without its tag. The image named by
-          LOCKFILES_APP already contains the Composer packages, so composer.lock is only scanned without it
-      COMPOSE_FILES:
-        required: false
-        type: string
-        default: ""
-        description: >-
-          Docker Compose files the project deploys with, relative to the repository root and separated by spaces or
-          newlines. Each service with an image is an application, named after the service; IMAGES is then ignored
-      COMPOSE_ENV_FILE:
-        required: false
-        type: string
-        default: ""
-        description: "Env file Compose interpolates COMPOSE_FILES with (e.g. for image tags)"
+          JSON array of the {name, ref} images we build and deployed, for Dockerized projects: init, php, supervisord
+          and agent-server. Ignored on Upsun
       REGISTRY:
         required: false
         type: string
@@ -81,16 +60,6 @@ on:
         type: string
         default: ""
         description: "Username for REGISTRY; defaults to the actor, for ghcr.io"
-      LOCKFILES_APP:
-        required: false
-        type: string
-        default: "php"
-        description: "Application the lockfiles belong to, since it serves the compiled frontends. When it's one of IMAGES (by name), they're merged into that image's SBOM; otherwise they make up an application of that name on their own, e.g. on Upsun"
-      LOCKFILE_APPS:
-        required: false
-        type: string
-        default: "{}"
-        description: "JSON object assigning a lockfile, by folder (relative to PIMCORE_ROOT), to a different application, e.g. a Node service that runs on its own"
       SUBMODULES:
         required: false
         type: boolean
@@ -133,18 +102,17 @@ jobs:
         run: echo "enabled=$([ -n "$DT_API_KEY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   prepare:
-    name: Find what to SBOM
+    name: List applications
     needs: enabled
     if: needs.enabled.outputs.enabled == 'true'
     runs-on: ubuntu-24.04
     outputs:
-      target: ${{ steps.applications.outputs.TARGET }}
-      images: ${{ steps.applications.outputs.IMAGES }}
+      type: ${{ steps.applications.outputs.TYPE }}
+      applications: ${{ steps.applications.outputs.APPLICATIONS }}
+      lockfiles: ${{ steps.applications.outputs.LOCKFILES }}
       base: ${{ steps.id.outputs.base }}
       repo: ${{ steps.id.outputs.repo }}
       sha: ${{ steps.commit.outputs.sha }}
-      lockfiles: ${{ steps.applications.outputs.LOCKFILES }}
-      apps: ${{ steps.applications.outputs.APPS }}
     steps:
       - name: Checkout workflow repo (composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -170,12 +138,7 @@ jobs:
         uses: ./reusable-workflow/.github/actions/list-applications
         with:
           PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
-          DEPLOY_TARGET: ${{ inputs.DEPLOY_TARGET }}
           IMAGES: ${{ inputs.IMAGES }}
-          COMPOSE_FILES: ${{ inputs.COMPOSE_FILES }}
-          COMPOSE_ENV_FILE: ${{ inputs.COMPOSE_ENV_FILE }}
-          LOCKFILES_APP: ${{ inputs.LOCKFILES_APP }}
-          LOCKFILE_APPS: ${{ inputs.LOCKFILE_APPS }}
 
       - name: Compute DT base path
         id: id
@@ -228,7 +191,7 @@ jobs:
           GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
           GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
 
-      # Uploaded as an artifact, then merged into its application's SBOM by the images or apps job
+      # Uploaded as an artifact, then merged into its application's SBOM by the upload job
       - name: Generate lockfile SBOM
         uses: ./reusable-workflow/.github/actions/generate-sbom
         with:
@@ -237,18 +200,18 @@ jobs:
           SCAN_REF: ${{ matrix.lockfile.path }}
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
-  images:
-    name: Image SBOM -> DT (${{ matrix.image.name }})
+  upload:
+    name: Upload ${{ matrix.app.name }} SBOM to DT
     needs: [prepare, lockfiles]
-    # Runs when there were no lockfiles (lockfiles skipped), but not when one failed, since the image would be incomplete
+    # Runs when there were no lockfiles (lockfiles skipped), but not when one failed, since the SBOM would be incomplete
     if: >-
       !cancelled() && needs.prepare.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.lockfiles.result) &&
-      needs.prepare.outputs.images != '[]'
+      needs.prepare.outputs.applications != '[]'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(needs.prepare.outputs.images) }}
+        app: ${{ fromJSON(needs.prepare.outputs.applications) }}
     steps:
       - name: Checkout workflow repo (composite actions)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -258,80 +221,41 @@ jobs:
           path: reusable-workflow
           fetch-depth: 1
 
-      - name: Generate image SBOM
-        id: sbom
+      - name: Generate ${{ matrix.app.name }} image SBOM
+        id: image
+        if: matrix.app.image != ''
         uses: ./reusable-workflow/.github/actions/pull-image-sbom
         with:
-          NAME: ${{ matrix.image.name }}
-          REF: ${{ matrix.image.ref }}
+          NAME: ${{ matrix.app.name }}
+          REF: ${{ matrix.app.image }}
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
           REGISTRY: ${{ inputs.REGISTRY }}
           REGISTRY_USERNAME: ${{ inputs.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || secrets.TORQ_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: Merge the image's lockfile SBOMs
-        if: steps.sbom.outputs.DIGEST
+      - name: Merge ${{ matrix.app.name }} lockfile SBOMs
         id: merge
+        if: matrix.app.image == '' || steps.image.outputs.DIGEST
         uses: ./reusable-workflow/.github/actions/merge-sboms
         with:
-          SBOM_PATH: sbom-${{ matrix.image.name }}.cdx.json
-          APP: ${{ matrix.image.name }}
+          SBOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
+          APP: ${{ matrix.app.name }}
           LOCKFILES: ${{ needs.prepare.outputs.lockfiles }}
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
 
-      - name: Upload image SBOM to DT
-        if: steps.sbom.outputs.DIGEST
+      - name: Upload ${{ matrix.app.name }} SBOM to DT
+        if: steps.merge.outcome == 'success'
         uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
         with:
           DT_URL: ${{ inputs.DT_URL }}
           DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.image.name }}
+          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.app.name }}
           VERSION: ${{ inputs.ENVIRONMENT }}
-          BOM_PATH: sbom-${{ matrix.image.name }}.cdx.json
-          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},image"
+          BOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
+          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.type }}"
           PROPERTIES: |
             commit-sha=${{ needs.prepare.outputs.sha }}
-            image-digest=${{ steps.sbom.outputs.DIGEST }}
-            lockfiles=${{ steps.merge.outputs.LOCKFILE_PATHS }}
-            deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
-  apps:
-    name: Application SBOM -> DT (${{ matrix.app }})
-    needs: [prepare, lockfiles]
-    if: needs.prepare.outputs.apps != '[]'
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        app: ${{ fromJSON(needs.prepare.outputs.apps) }}
-    steps:
-      - name: Checkout workflow repo (composite actions)
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: TorqIT/pimcore-github-actions-workflows
-          ref: ${{ job.workflow_sha }}
-          path: reusable-workflow
-          fetch-depth: 1
-
-      - name: Merge the application's lockfile SBOMs
-        id: merge
-        uses: ./reusable-workflow/.github/actions/merge-sboms
-        with:
-          SBOM_PATH: sbom-${{ matrix.app }}.cdx.json
-          APP: ${{ matrix.app }}
-          LOCKFILES: ${{ needs.prepare.outputs.lockfiles }}
-          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
-
-      - name: Upload application SBOM to DT
-        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
-        with:
-          DT_URL: ${{ inputs.DT_URL }}
-          DT_API_KEY: ${{ secrets.DT_API_KEY }}
-          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.app }}
-          VERSION: ${{ inputs.ENVIRONMENT }}
-          BOM_PATH: sbom-${{ matrix.app }}.cdx.json
-          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.target }},application"
-          PROPERTIES: |
-            commit-sha=${{ needs.prepare.outputs.sha }}
+            image=${{ matrix.app.image }}
+            image-digest=${{ steps.image.outputs.DIGEST }}
             lockfiles=${{ steps.merge.outputs.LOCKFILE_PATHS }}
             deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

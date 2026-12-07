@@ -1,178 +1,106 @@
 name: "List applications"
 description: >-
-  Works out which applications a project runs, so CI and Dependency-Track build the same SBOMs: each image that
-  makes up an application, and which application each lockfile belongs to. An application is an image whose SBOM the
-  lockfiles assigned to it are merged into, or, when it has no image (e.g. on Upsun), those lockfiles alone.
+  Works out which applications a project runs and what each is made of, so CI and Dependency-Track build the same
+  SBOMs. On Upsun, the applications are the ones in its config. Otherwise the project is Dockerized, and the
+  applications are the images we build. An application is made of its image, if it has one, and the lockfiles
+  assigned to it.
 inputs:
   PROJECT_DIR:
     required: false
     default: "."
     description: "Directory holding composer.lock; npm lockfiles are found anywhere under it"
-  DEPLOY_TARGET:
-    required: false
-    default: ""
-    description: "Override detection: upsun | azure-container-apps | vm-docker-compose | other"
   IMAGES:
     required: false
     default: "[]"
-    description: "JSON array of the images the project deploys: refs, or {name, ref} objects. name defaults to the last part of the ref without its tag. Ignored on targets that don't deploy images, and when COMPOSE_FILES are given"
-  COMPOSE_FILES:
-    required: false
-    default: ""
-    description: "Docker Compose files the project deploys with, relative to the repository root and separated by spaces or newlines. Each service with an image is an application, named after the service. Ignored on targets that don't deploy images"
-  COMPOSE_ENV_FILE:
-    required: false
-    default: ""
-    description: "Env file Compose interpolates COMPOSE_FILES with"
-  BUILT_IMAGES:
-    required: false
-    default: "[]"
-    description: "JSON array of the names of images the caller builds from the project itself (CI does); every other image is pulled"
-  LOCKFILES_APP:
-    required: false
-    default: "php"
-    description: "Application the lockfiles belong to by default. On Upsun, they belong to the application whose source root holds them instead"
-  LOCKFILE_APPS:
-    required: false
-    default: "{}"
-    description: "JSON object assigning a lockfile, by folder (relative to PROJECT_DIR), to a different application. Wins over the Upsun config"
+    description: "JSON array of the {name, ref} images we build, for Dockerized projects. ref defaults to name. Ignored on Upsun"
 outputs:
-  TARGET:
-    description: "Resolved deploy target"
-    value: ${{ steps.detect.outputs.TARGET }}
-  IMAGES:
-    description: "JSON array of {name, ref, built} images, one per application that runs as an image"
-    value: ${{ steps.images.outputs.images }}
-  IMAGE_NAMES:
-    description: "JSON array of the images' names"
-    value: ${{ steps.images.outputs.names }}
-  BUILT:
-    description: "JSON array of the names of the images in BUILT_IMAGES that the project runs"
-    value: ${{ steps.images.outputs.built }}
-  PULLED:
-    description: "JSON array of {name, ref} images the caller doesn't build, to pull from their registry"
-    value: ${{ steps.images.outputs.pulled }}
+  TYPE:
+    description: "How the project is deployed: upsun or docker"
+    value: ${{ steps.type.outputs.type }}
+  APPLICATIONS:
+    description: "JSON array of {name, image} applications; image is the ref of the application's image, or empty"
+    value: ${{ steps.assign.outputs.applications }}
   LOCKFILES:
     description: "JSON array of {path, folder, id, app} lockfiles (see the find-lockfiles action)"
     value: ${{ steps.assign.outputs.lockfiles }}
-  APPS:
-    description: "JSON array of applications without an image, made up of their lockfiles alone"
-    value: ${{ steps.assign.outputs.apps }}
-  ALL:
-    description: "JSON array of every application's name: IMAGE_NAMES followed by APPS"
-    value: ${{ steps.assign.outputs.all }}
 
 runs:
   using: "composite"
   steps:
-    - name: Detect deploy target
-      id: detect
-      uses: ./reusable-workflow/.github/actions/detect-deploy-target
-      with:
-        PROJECT_DIR: ${{ inputs.PROJECT_DIR }}
-        DEPLOY_TARGET: ${{ inputs.DEPLOY_TARGET }}
-
-    - name: List images
-      id: images
+    - name: Detect deployment type
+      id: type
       shell: bash
-      env:
-        IMAGES: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.IMAGES || '[]' }}
-        COMPOSE_FILES: ${{ steps.detect.outputs.BUILD_IMAGES == 'true' && inputs.COMPOSE_FILES || '' }}
-        COMPOSE_ENV_FILE: ${{ inputs.COMPOSE_ENV_FILE }}
-        BUILT_IMAGES: ${{ inputs.BUILT_IMAGES }}
-        TARGET: ${{ steps.detect.outputs.TARGET }}
       run: |
-        set -euo pipefail
-        read -ra files <<< "$(tr '\n' ' ' <<< "$COMPOSE_FILES")"
-        if [ ${#files[@]} -eq 0 ] && [ "$TARGET" = vm-docker-compose ]; then
-          echo "::warning::No COMPOSE_FILES given, so only these images are listed, not every service the project runs"
-        fi
-        if [ ${#files[@]} -gt 0 ]; then
-          args=()
-          for file in "${files[@]}"; do args+=(-f "$file"); done
-          if [ -f "$COMPOSE_ENV_FILE" ]; then
-            args+=(--env-file "$COMPOSE_ENV_FILE")
-          elif [ -n "$COMPOSE_ENV_FILE" ]; then
-            echo "::warning::$COMPOSE_ENV_FILE doesn't exist, so image refs that use its variables are incomplete"
+        for file in .upsun/config.yaml .platform/applications.yaml .platform.app.yaml; do
+          if [ -f "$file" ]; then
+            echo "Upsun project ($file)"
+            echo "type=upsun" >> "$GITHUB_OUTPUT"
+            echo "config=$file" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          config=$(docker compose "${args[@]}" config --format json)
-          IMAGES=$(jq -c '.services | to_entries | map(select(.value.image) | {name: .key, ref: .value.image})' <<< "$config")
-        fi
+        done
+        echo "Dockerized project"
+        echo "type=docker" >> "$GITHUB_OUTPUT"
 
-        images=$(jq -c --argjson built "$BUILT_IMAGES" '
-          map(if type == "string" then {ref: .} else . end | .name //= (.ref | sub(".*/"; "") | sub("[:@].*"; ""))) |
-          unique_by(.name) | map(. + {built: (.name as $name | $built | index($name) != null)})
-        ' <<< "$IMAGES")
-        jq -r '.[] | "\(.name): \(if .built then "built" else .ref end)"' <<< "$images"
-        echo "images=$images" >> "$GITHUB_OUTPUT"
-        echo "names=$(jq -c 'map(.name)' <<< "$images")" >> "$GITHUB_OUTPUT"
-        echo "built=$(jq -c 'map(select(.built) | .name)' <<< "$images")" >> "$GITHUB_OUTPUT"
-        echo "pulled=$(jq -c 'map(select(.built | not) | {name, ref})' <<< "$images")" >> "$GITHUB_OUTPUT"
-
+    # An image's SBOM already holds the Composer packages in its vendor directory
     - name: Find lockfiles
       id: lockfiles
       uses: ./reusable-workflow/.github/actions/find-lockfiles
       with:
         PROJECT_DIR: ${{ inputs.PROJECT_DIR }}
-        INCLUDE_COMPOSER: ${{ !contains(fromJSON(steps.images.outputs.names), inputs.LOCKFILES_APP) }}
+        INCLUDE_COMPOSER: ${{ steps.type.outputs.type == 'upsun' }}
 
-    - name: Find Upsun application config
-      id: upsun-config
-      if: steps.detect.outputs.TARGET == 'upsun'
-      shell: bash
-      run: |
-        for file in .upsun/config.yaml .platform/applications.yaml .platform.app.yaml; do
-          if [ -f "$file" ]; then
-            echo "file=$file" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-        done
-        echo "::warning::No Upsun application config found; lockfiles go to ${{ inputs.LOCKFILES_APP }}"
-
-    - name: Read Upsun application config
-      id: upsun-json
-      if: steps.upsun-config.outputs.file
+    - name: Read Upsun config
+      id: upsun
+      if: steps.type.outputs.type == 'upsun'
       uses: mikefarah/yq@f2944b823f84906a127dbd29e4c2a3e60c4e550e # v4.54.3
       with:
-        cmd: yq -o=json -I=0 '.' '${{ steps.upsun-config.outputs.file }}'
+        cmd: yq -o=json -I=0 '.' '${{ steps.type.outputs.config }}'
 
-    # On Upsun, each lockfile belongs to the application whose source root holds it. When roots tie (e.g. a Node
-    # service deployed from the repository root), the PHP application gets it, since it serves the compiled frontends.
     - name: Assign lockfiles to applications
       id: assign
       shell: bash
       env:
+        TYPE: ${{ steps.type.outputs.type }}
+        CONFIG_FILE: ${{ steps.type.outputs.config }}
+        CONFIG: ${{ steps.upsun.outputs.result || 'null' }}
+        IMAGES: ${{ inputs.IMAGES }}
         LOCKFILES: ${{ steps.lockfiles.outputs.LOCKFILES }}
-        IMAGES: ${{ steps.images.outputs.names }}
-        DEFAULT_APP: ${{ inputs.LOCKFILES_APP }}
-        OVERRIDES: ${{ inputs.LOCKFILE_APPS }}
-        UPSUN_FILE: ${{ steps.upsun-config.outputs.file }}
-        UPSUN_CONFIG: ${{ steps.upsun-json.outputs.result || 'null' }}
       run: |
         set -euo pipefail
-        upsun_apps=$(jq -c --arg file "$UPSUN_FILE" '
-          if . == null then []
-          else
+        if [ "$TYPE" = upsun ]; then
+          apps=$(jq -c --arg file "$CONFIG_FILE" '
             (if $file == ".upsun/config.yaml" then .applications
              elif $file == ".platform.app.yaml" then [.]
              else . end) |
             (if type == "array" then . else to_entries | map(.value + {name: .key}) end) |
             map({name, type: (.type // ""), root: (.source.root // "/" | ltrimstr("/") | rtrimstr("/"))})
-          end
-        ' <<< "$UPSUN_CONFIG")
-        if [ "$upsun_apps" != "[]" ]; then
-          jq -r '.[] | "Upsun application \(.name) (\(.type)) at /\(.root)"' <<< "$upsun_apps"
+          ' <<< "$CONFIG")
+          # A lockfile belongs to the application whose source root holds it. When roots tie (e.g. a Node service
+          # deployed from the repository root), the PHP application gets it, since it serves the compiled frontends.
+          lockfiles=$(jq -c --argjson apps "$apps" '
+            map(. as $lockfile | . + {app: (
+              [$apps[] | select(.root as $root | $root == "" or ($lockfile.path | startswith($root + "/")))] |
+              max_by([(.root | length), (.type | startswith("php"))]) | .name // null
+            )})
+          ' <<< "$LOCKFILES")
+          jq -r '.[] | select(.app == null) | "\(.path) is outside every application, so it is not scanned"' <<< "$lockfiles"
+          lockfiles=$(jq -c 'map(select(.app != null))' <<< "$lockfiles")
+          jq -r --argjson lockfiles "$lockfiles" '.[] | select(.name as $name | $lockfiles | any(.app == $name) | not) |
+            "\(.name) has no lockfiles, so it is not scanned"' <<< "$apps"
+          images='[]'
+        else
+          # The php image serves the compiled frontends, whose npm packages its SBOM can't see
+          lockfiles=$(jq -c 'map(. + {app: "php"})' <<< "$LOCKFILES")
+          # Only the images we build are listed for now, not services that run third-party images
+          images=$(jq -c 'map({name, image: (.ref // .name)})' <<< "$IMAGES")
         fi
 
-        lockfiles=$(jq -c --arg default "$DEFAULT_APP" --argjson overrides "$OVERRIDES" --argjson upsun "$upsun_apps" '
-          def upsun_app($path):
-            [$upsun[] | select(.root as $root | $root == "" or ($path | startswith($root + "/")))] |
-            max_by([(.root | length), (.type | startswith("php"))]) | .name // null;
-          map(. + {app: ($overrides[.folder] // upsun_app(.path) // $default)})
-        ' <<< "$LOCKFILES")
-        jq -r --argjson lockfiles "$lockfiles" '.[] | select(.name as $name | $lockfiles | map(.app) | index($name) | not) | "Upsun application \(.name) has no lockfiles, so it is not scanned"' <<< "$upsun_apps"
-        apps=$(jq -c --argjson images "$IMAGES" '[.[].app] | unique | map(select(. as $app | $images | index($app) | not))' <<< "$lockfiles")
-        jq -r --argjson images "$IMAGES" '.[] | .app as $app | "\(.path): \($app)\(if $images | index($app) then " image" else "" end)"' <<< "$lockfiles"
+        applications=$(jq -c --argjson lockfiles "$lockfiles" '
+          . + ([$lockfiles[].app] | unique | map({name: ., image: ""})) | unique_by(.name)
+        ' <<< "$images")
+        jq -r --argjson lockfiles "$lockfiles" '.[] | .name as $name |
+          "\($name): \([(if .image != "" then "image \(.image)" else empty end), ($lockfiles[] | select(.app == $name) | .path)] | join(", "))"
+        ' <<< "$applications"
+        echo "applications=$applications" >> "$GITHUB_OUTPUT"
         echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
-        echo "apps=$apps" >> "$GITHUB_OUTPUT"
-        echo "all=$(jq -nc --argjson images "$IMAGES" --argjson apps "$apps" '$images + $apps')" >> "$GITHUB_OUTPUT"

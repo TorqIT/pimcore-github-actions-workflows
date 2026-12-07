@@ -1,5 +1,5 @@
 name: "Scan image"
-description: "Scans an application's SBOM with Trivy for fixable CRITICAL, HIGH and MEDIUM vulnerabilities, prints the results and uploads them as an artifact for the scan report. Fails on CRITICAL or HIGH, or MEDIUM in KEV or with EPSS > 10%, unless BLOCKING is 'false'"
+description: "Scans an application's SBOM with Trivy for fixable CRITICAL, HIGH and MEDIUM vulnerabilities, prints the results and uploads them as an artifact for the scan report. Fails on CRITICAL or HIGH, or MEDIUM in KEV or with EPSS > 10%"
 inputs:
   NAME:
     required: true
@@ -18,10 +18,6 @@ inputs:
     required: false
     default: ""
     description: "Path to .trivyignore.yaml file (e.g. ./.trivyignore.yaml)"
-  BLOCKING:
-    required: false
-    default: "true"
-    description: "When 'false', record and report the findings without failing the job"
 
 runs:
   using: "composite"
@@ -95,7 +91,7 @@ runs:
         if-no-files-found: ignore
 
     - name: Fail if Trivy found vulnerabilities that fail CI
-      if: steps.outcome.outputs.OUTCOME == 'failure' && inputs.BLOCKING != 'false'
+      if: steps.outcome.outputs.OUTCOME == 'failure'
       shell: bash
       env:
         NAME: ${{ inputs.NAME }}

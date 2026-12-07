@@ -159,26 +159,6 @@ on:
         type: string
         default: ""
         description: "Path to .trivyignore.yaml file (e.g. ./.trivyignore.yaml)"
-      DEPLOY_TARGET:
-        required: false
-        type: string
-        default: ""
-        description: "Override deploy target detection: upsun | azure-container-apps | vm-docker-compose | other. Images are only built and scanned on targets that deploy them"
-      COMPOSE_FILES:
-        required: false
-        type: string
-        default: ""
-        description: "For vm-docker-compose: the Compose files the project deploys with, as passed to the Dependency-Track workflow. Images CI builds are built; the others are pulled and scanned, but don't fail CI"
-      COMPOSE_ENV_FILE:
-        required: false
-        type: string
-        default: ""
-        description: "Env file Compose interpolates COMPOSE_FILES with"
-      LOCKFILE_APPS:
-        required: false
-        type: string
-        default: "{}"
-        description: "JSON object assigning a lockfile, by folder (relative to PIMCORE_ROOT), to an application other than php. Pass the same value to the Dependency-Track workflow"
       RUN_TIME_SECRETS_AS_ENV_VARS:
         type: boolean
         required: false
@@ -329,13 +309,9 @@ jobs:
     runs-on: ${{ inputs.RUNNER }}
     outputs:
       slug: ${{ steps.ref-slug.outputs.slug }}
-      images: ${{ steps.applications.outputs.IMAGES }}
-      image_names: ${{ steps.applications.outputs.IMAGE_NAMES }}
-      build: ${{ steps.build.outputs.matrix }}
-      pulled: ${{ steps.applications.outputs.PULLED }}
-      pulled_names: ${{ steps.build.outputs.pulled_names }}
+      applications: ${{ steps.applications.outputs.APPLICATIONS }}
       lockfiles: ${{ steps.applications.outputs.LOCKFILES }}
-      all: ${{ steps.applications.outputs.ALL }}
+      build: ${{ steps.build.outputs.matrix }}
     steps:
       - name: Checkout workflow repository to use composite actions
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -367,35 +343,11 @@ jobs:
           REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
         run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
 
-      - name: List the images CI can build
-        id: buildable
+      - name: List the images we build
+        id: images
         env:
           INIT: ${{ inputs.INIT }}
           AGENT_SERVER: ${{ inputs.AGENT_SERVER }}
-        run: |
-          names=$(jq -nc --argjson init "$INIT" --argjson agent "$AGENT_SERVER" '
-            [(if $init then "init" else empty end), "php", "supervisord", (if $agent then "agent-server" else empty end)]
-          ')
-          echo "names=$names" >> "$GITHUB_OUTPUT"
-          echo "images=$(jq -c 'map({name: ., ref: .})' <<< "$names")" >> "$GITHUB_OUTPUT"
-
-      - name: List applications
-        id: applications
-        uses: ./reusable-workflow/.github/actions/list-applications
-        with:
-          PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
-          DEPLOY_TARGET: ${{ inputs.DEPLOY_TARGET }}
-          IMAGES: ${{ steps.buildable.outputs.images }}
-          COMPOSE_FILES: ${{ inputs.COMPOSE_FILES }}
-          COMPOSE_ENV_FILE: ${{ inputs.COMPOSE_ENV_FILE }}
-          BUILT_IMAGES: ${{ steps.buildable.outputs.names }}
-          LOCKFILE_APPS: ${{ inputs.LOCKFILE_APPS }}
-
-      - name: List the images to build
-        id: build
-        env:
-          BUILT: ${{ steps.applications.outputs.BUILT }}
-          PULLED: ${{ steps.applications.outputs.PULLED }}
           INIT_DOCKERFILE: ${{ inputs.INIT_DOCKERFILE }}
           INIT_DOCKER_TARGET: ${{ inputs.INIT_DOCKER_TARGET }}
           PHP_DOCKERFILE: ${{ inputs.PHP_DOCKERFILE }}
@@ -408,15 +360,31 @@ jobs:
           SUPERVISORD_DOCKERFILE: ${{ inputs.SUPERVISORD_DOCKERFILE }}
           SUPERVISORD_TARGET: ${{ inputs.SUPERVISORD_TARGET }}
         run: |
-          echo "matrix=$(jq -nc --argjson built "$BUILT" '[
-            {name: "init", dockerfile: env.INIT_DOCKERFILE, target: env.INIT_DOCKER_TARGET},
+          echo "images=$(jq -nc --argjson init "$INIT" --argjson agent "$AGENT_SERVER" '[
+            (if $init then {name: "init", dockerfile: env.INIT_DOCKERFILE, target: env.INIT_DOCKER_TARGET} else empty end),
             {name: "php", dockerfile: env.PHP_DOCKERFILE, target: env.PHP_DOCKER_TARGET,
              npm_build: env.NPM_BUILD, npm_spa: env.NPM_SPA, spa_twig: env.SPA_TWIG,
              frontend_root: env.FRONTEND_ROOT, npm_run_cmd: env.NPM_RUN_CMD},
             {name: "supervisord", dockerfile: env.SUPERVISORD_DOCKERFILE, target: env.SUPERVISORD_TARGET},
-            {name: "agent-server", image_ref: "ci/agent-server:\(env.GITHUB_RUN_ID)"}
-          ] | map(select(.name as $name | $built | index($name)))')" >> "$GITHUB_OUTPUT"
-          echo "pulled_names=$(jq -c 'map(.name)' <<< "$PULLED")" >> "$GITHUB_OUTPUT"
+            (if $agent then {name: "agent-server", ref: "ci/agent-server:\(env.GITHUB_RUN_ID)"} else empty end)
+          ] | map(.ref //= "\(.name):ci-\(env.GITHUB_RUN_ID)")')" >> "$GITHUB_OUTPUT"
+
+      - name: List applications
+        id: applications
+        uses: ./reusable-workflow/.github/actions/list-applications
+        with:
+          PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
+          IMAGES: ${{ steps.images.outputs.images }}
+
+      - name: List the images to build
+        id: build
+        env:
+          IMAGES: ${{ steps.images.outputs.images }}
+          APPLICATIONS: ${{ steps.applications.outputs.APPLICATIONS }}
+        run: |
+          echo "matrix=$(jq -c --argjson applications "$APPLICATIONS" '
+            map(select(.name as $name | $applications | any(.name == $name and .image != "")))
+          ' <<< "$IMAGES")" >> "$GITHUB_OUTPUT"
 
   lockfiles:
     name: Lockfile SBOM (${{ matrix.lockfile.path }})
@@ -513,7 +481,7 @@ jobs:
           SPA_TWIG: ${{ matrix.spa_twig }}
           NPM_RUN_CMD: ${{ matrix.npm_run_cmd }}
           PUSH: false
-          TAGS: "${{ matrix.name }}:ci-${{ github.run_id }}"
+          TAGS: ${{ matrix.ref }}
 
       - name: Build agent-server image
         if: matrix.name == 'agent-server'
@@ -532,44 +500,18 @@ jobs:
         with:
           NAME: ${{ matrix.name }}
           SCAN_TYPE: image
-          SCAN_REF: ${{ matrix.image_ref || format('{0}:ci-{1}', matrix.name, github.run_id) }}
+          SCAN_REF: ${{ matrix.ref }}
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
-
-  pull:
-    name: Pull ${{ matrix.image.name }} image
-    runs-on: ${{ inputs.RUNNER }}
-    needs: applications
-    if: needs.applications.outputs.pulled != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ${{ fromJSON(needs.applications.outputs.pulled) }}
-    steps:
-      - name: Checkout workflow repository to use composite actions
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: TorqIT/pimcore-github-actions-workflows
-          ref: ${{ job.workflow_sha }}
-          path: reusable-workflow
-          fetch-depth: 1
-
-      - name: Generate ${{ matrix.image.name }} image SBOM
-        uses: ./reusable-workflow/.github/actions/pull-image-sbom
-        with:
-          NAME: ${{ matrix.image.name }}
-          REF: ${{ matrix.image.ref }}
-          ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
-          REGISTRY_PASSWORD: ${{ secrets.TORQ_GITHUB_TOKEN }}
 
   scan:
-    name: Scan ${{ matrix.app }} SBOM
+    name: Scan ${{ matrix.app.name }} SBOM
     runs-on: ${{ inputs.RUNNER }}
-    needs: [applications, lockfiles, build, pull]
-    if: "!cancelled() && needs.applications.result == 'success' && needs.applications.outputs.all != '[]'"
+    needs: [applications, lockfiles, build]
+    if: "!cancelled() && needs.applications.result == 'success' && needs.applications.outputs.applications != '[]'"
     strategy:
       fail-fast: false
       matrix:
-        app: ${{ fromJSON(needs.applications.outputs.all) }}
+        app: ${{ fromJSON(needs.applications.outputs.applications) }}
     steps:
       - name: Checkout workflow repository to use composite actions
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -584,35 +526,33 @@ jobs:
         with:
           version: "1.7"
 
-      - name: Download ${{ matrix.app }} image SBOM
+      - name: Download ${{ matrix.app.name }} image SBOM
         id: image
-        if: contains(fromJSON(needs.applications.outputs.image_names), matrix.app)
+        if: matrix.app.image != ''
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sbom-${{ matrix.app }}-${{ needs.applications.outputs.slug }}
+          name: sbom-${{ matrix.app.name }}-${{ needs.applications.outputs.slug }}
 
-      - name: Merge ${{ matrix.app }} lockfile SBOMs
+      - name: Merge ${{ matrix.app.name }} lockfile SBOMs
         id: merge
         if: steps.image.outcome != 'failure'
         continue-on-error: true
         uses: ./reusable-workflow/.github/actions/merge-sboms
         with:
-          SBOM_PATH: sbom-${{ matrix.app }}.cdx.json
-          APP: ${{ matrix.app }}
+          SBOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
+          APP: ${{ matrix.app.name }}
           LOCKFILES: ${{ needs.applications.outputs.lockfiles }}
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
 
-      - name: Scan ${{ matrix.app }} SBOM
+      - name: Scan ${{ matrix.app.name }} SBOM
         uses: ./reusable-workflow/.github/actions/scan-image
         with:
-          NAME: ${{ matrix.app }}
-          SBOM_PATH: sbom-${{ matrix.app }}.cdx.json
+          NAME: ${{ matrix.app.name }}
+          SBOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
           SKIP_SCAN: ${{ steps.image.outcome == 'failure' || steps.merge.outcome != 'success' }}
           TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
-          # A pulled image's findings are fixed upstream, not in the pull request
-          BLOCKING: ${{ !contains(fromJSON(needs.applications.outputs.pulled_names), matrix.app) }}
 
   post-scan-report:
     name: Post security scan results to PR
@@ -632,8 +572,7 @@ jobs:
         uses: ./reusable-workflow/.github/actions/post-scan-report
         with:
           SEMGREP_OUTCOME: ${{ needs.sast.outputs.semgrep-outcome }}
-          APPLICATIONS: ${{ needs.applications.outputs.all }}
-          IMAGES: ${{ needs.applications.outputs.images }}
+          APPLICATIONS: ${{ needs.applications.outputs.applications }}
           LOCKFILES: ${{ needs.applications.outputs.lockfiles }}
           PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
           REF: ${{ inputs.PROJECT_REPOSITORY_REF }}

@@ -291,6 +291,8 @@ jobs:
     name: Build and push Pimcore Docker images
     runs-on: ${{ inputs.BUILD_RUNNER }}
     environment: ${{ inputs.ENVIRONMENT }}
+    outputs:
+      images: ${{ steps.images.outputs.images }}
 
     steps:
       - name: Create token from GitHub App
@@ -402,6 +404,20 @@ jobs:
           IMAGE: ${{ inputs.AGENT_SERVER_IMAGE }}
           CACHE_FROM: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0}', inputs.AGENT_SERVER_IMAGE) || '' }}
           CACHE_TO: ${{ inputs.USE_GHA_CACHE && format('type=gha,scope={0},mode=min', inputs.AGENT_SERVER_IMAGE) || '' }}
+
+      - name: List the images built
+        id: images
+        env:
+          REGISTRY: ${{ inputs.CONTAINER_REGISTRY }}
+          INIT: ${{ inputs.INIT && (inputs.INIT_IMAGE || 'init') || '' }}
+          PHP: ${{ inputs.PHP_IMAGE }}
+          SUPERVISORD: ${{ inputs.SUPERVISORD_IMAGE }}
+          AGENT_SERVER: ${{ inputs.AGENT_SERVER && inputs.AGENT_SERVER_IMAGE || '' }}
+        run: |
+          echo "images=$(jq -nc '[
+            {name: "init", image: env.INIT}, {name: "php", image: env.PHP},
+            {name: "supervisord", image: env.SUPERVISORD}, {name: "agent-server", image: env.AGENT_SERVER}
+          ] | map(select(.image != "") | {name, ref: "\(env.REGISTRY)/\(.image):\(env.GITHUB_RUN_ID)"})')" >> "$GITHUB_OUTPUT"
 
   deploy-containers:
     name: Deploy containers via Docker Compose
@@ -631,8 +647,8 @@ jobs:
           EOF
 
   dependency-track:
-    name: Sync running containers to Dependency-Track
-    needs: deploy-containers
+    name: Sync deployed applications to Dependency-Track
+    needs: [build-and-push-images, deploy-containers]
     if: inputs.DEPENDENCY_TRACK_CLIENT != ''
     uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/workflow-dependency-track.yml@v7
     permissions:
@@ -641,11 +657,8 @@ jobs:
     with:
       CLIENT: ${{ inputs.DEPENDENCY_TRACK_CLIENT }}
       ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
-      DEPLOY_TARGET: vm-docker-compose
       PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
-      LOCKFILES_APP: ${{ inputs.PHP_SERVICE }}
-      COMPOSE_FILES: docker-compose.yaml ${{ inputs.DOCKER_COMPOSE_FILE }}
-      COMPOSE_ENV_FILE: ${{ inputs.ENV_FILE }}
+      IMAGES: ${{ needs.build-and-push-images.outputs.images }}
       REGISTRY: ${{ inputs.CONTAINER_REGISTRY }}
       REGISTRY_USERNAME: ${{ inputs.CONTAINER_REGISTRY_USERNAME }}
       SUBMODULES: ${{ inputs.SUBMODULES }}
