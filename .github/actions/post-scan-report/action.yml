@@ -112,16 +112,12 @@ runs:
               epss: (if $top_epss == null then "-"
                      else "[\($top_epss.epss * 1000 | round / 10)%](https://api.first.org/data/v1/epss?cve=\($top_epss.cve))" end)
             };
-          def marked($severity; $risk): (if $risk.blocking then "❌ " else "⚠️ " end) + $severity;
+          # Only what fails CI is reported: every CRITICAL and HIGH, and a MEDIUM only when the assessment says it fails
+          def shown($severity; $risk): $severity != "MEDIUM" or $risk.blocking;
         '
 
         assessment_file() {
           if jq empty "$1" 2>/dev/null; then echo "$1"; else echo /dev/null; fi
-        }
-
-        # Vulnerabilities that don't fail CI are still listed, so show a scan's details when it has any
-        has_findings() {
-          jq -e 'length > 0' "$1" >/dev/null 2>&1
         }
 
         status_icon() {
@@ -158,11 +154,6 @@ runs:
           fi
         done
 
-        findings_present=false
-        for assessment in ./trivy-results-*/trivy-*-assessment.json; do
-          if has_findings "$assessment"; then findings_present=true; fi
-        done
-
         LOGS_URL="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
         {
@@ -173,9 +164,6 @@ runs:
           if [ "$failure_count" -gt 0 ]; then
             echo "> [!CAUTION]"
             echo "> **$failure_count scan(s) failed** — action required. See below for what to fix."
-          elif [ "$findings_present" = true ]; then
-            echo "> [!TIP]"
-            echo "> All scans passed. The vulnerabilities listed below don't fail CI, but should be fixed when convenient."
           else
             echo "> [!TIP]"
             echo "> All scans passed — no immediate action required."
@@ -189,14 +177,11 @@ runs:
             echo "| ${project}-${trivy_names[$i]} | ${trivy_contents[$i]} | $(status_icon "${trivy_outcomes[$i]}") |"
           done
 
-          if [ "$failure_count" -gt 0 ] || [ "$findings_present" = true ]; then
+          if [ "$failure_count" -gt 0 ]; then
             echo ""
             echo "---"
             echo ""
             echo "_Refer to the [action logs]($LOGS_URL) for full scan output._"
-            echo ""
-            echo "- ❌ **Fails CI:** any CRITICAL or HIGH, and any MEDIUM that is [actively exploited](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) (KEV) or [likely to be exploited](https://www.first.org/epss/) (EPSS above 10%)"
-            echo "- ⚠️ **Doesn't fail CI:** any other MEDIUM"
 
             if [ "$semgrep_outcome" = "failure" ]; then
               echo ""
@@ -243,7 +228,7 @@ runs:
               name="${trivy_names[$j]}"
               label="${project}-${name}"
               t_outcome="${trivy_outcomes[$j]}"
-              if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ] || has_findings "./trivy-results-${name}/trivy-${name}-assessment.json"; then
+              if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ]; then
                 echo ""
                 echo "<details>"
                 echo "<summary><strong>$label</strong></summary>"
@@ -255,13 +240,14 @@ runs:
                   echo "Fix OS packages in the Dockerfile, and Composer or npm packages in their lockfile. Location shows where each package was found."
                   echo ""
                   trivy_json="./trivy-results-${name}/trivy-${name}.json"
+                  trivy_assessment=$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")
                   trivy_failed=true
                   if [ -z "$trivy_ignore_id" ]; then
-                    trivy_ignore_id=$(jq -r '[.Results[]?.Vulnerabilities[]?.VulnerabilityID] | first // empty' "$trivy_json" 2>/dev/null || true)
+                    trivy_ignore_id=$(jq -r '[.[] | select(.blocking) | .id] | first // empty' "$trivy_assessment" 2>/dev/null || true)
                   fi
                   rows=""
                   if jq empty "$trivy_json" 2>/dev/null; then
-                    rows=$(jq -r --slurpfile assess "$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")" "$RISK_JQ"'
+                    rows=$(jq -r --slurpfile assess "$trivy_assessment" "$RISK_JQ"'
                     def norm(v):
                       (v // "" | ascii_downcase | ltrimstr("v")) as $s |
                       ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
@@ -304,9 +290,10 @@ runs:
                                      (if ($ids | length) > 3 then " _+\(($ids | length) - 3) more_" else "" end))
                       }
                     ) |
-                    sort_by((.blocking | not), (.severity | sev_rank), .pkg, .location) |
+                    map(select(shown(.severity; {blocking}))) |
+                    sort_by((.severity | sev_rank), .pkg, .location) |
                     .[] |
-                    [.pkg, marked(.severity; {blocking}), .installed, .fix, .advisories, .kev, .epss, .location] |
+                    [.pkg, .severity, .installed, .fix, .advisories, .kev, .epss, .location] |
                     @tsv
                     ' "$trivy_json" 2>/dev/null || echo "")
                   fi
