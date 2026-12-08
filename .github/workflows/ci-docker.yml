@@ -556,7 +556,6 @@ jobs:
         with:
           SEMGREP_OUTCOME: ${{ needs.sast.outputs.semgrep-outcome }}
           APPLICATIONS: ${{ needs.applications.outputs.applications }}
-          LOCKFILES: ${{ needs.applications.outputs.lockfiles }}
           PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
           REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

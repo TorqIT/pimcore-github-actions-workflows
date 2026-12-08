@@ -9,10 +9,6 @@ inputs:
     required: false
     default: "[]"
     description: "JSON array of the {name, image} applications whose SBOMs Trivy scanned, one row each (see the list-applications action)"
-  LOCKFILES:
-    required: false
-    default: "[]"
-    description: "JSON array of the applications' {path, app} lockfiles"
   PROJECT_REPOSITORY:
     required: false
     default: ${{ github.repository }}
@@ -59,7 +55,6 @@ runs:
         # the branch name in REF cannot inject shell code.
         SEMGREP_OUTCOME: ${{ inputs.SEMGREP_OUTCOME }}
         APPLICATIONS: ${{ inputs.APPLICATIONS }}
-        LOCKFILES: ${{ inputs.LOCKFILES }}
         PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
         REF: ${{ inputs.REF }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -110,7 +105,6 @@ runs:
         mapfile -t trivy_names < <(jq -r '.[].name' <<< "$APPLICATIONS")
         trivy_outcomes=()
         trivy_statuses=()
-        trivy_lockfiles=()
         for name in "${trivy_names[@]}"; do
           outcome=$(cat "./trivy-results/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")
           counts=$(jq -r '
@@ -128,7 +122,6 @@ runs:
           else
             trivy_statuses+=("$(status_icon "$outcome")")
           fi
-          trivy_lockfiles+=("$(jq -r --arg name "$name" '[.[] | select(.app == $name) | "`\(.path)`"] | if length > 0 then join("<br>") else "-" end' <<< "$LOCKFILES")")
         done
 
         failure_count=0
@@ -161,10 +154,10 @@ runs:
           echo "|------|--------|"
           echo "| Semgrep SAST | $(status_icon "$semgrep_outcome") |"
           echo ""
-          echo "| Application | Lockfiles | Trivy |"
-          echo "|-------------|-----------|-------|"
+          echo "| Application | Trivy |"
+          echo "|-------------|-------|"
           for i in "${!trivy_names[@]}"; do
-            echo "| ${project}-${trivy_names[$i]} | ${trivy_lockfiles[$i]} | ${trivy_statuses[$i]} |"
+            echo "| ${project}-${trivy_names[$i]} | ${trivy_statuses[$i]} |"
           done
 
           abandoned_rows=$(for name in "${trivy_names[@]}"; do
@@ -340,7 +333,7 @@ runs:
                         current_location="$location"
                         echo "**\`$location\`**"
                         echo ""
-                        echo "| Package | Severity | Version | Advisory | KEV | [EPSS](https://www.first.org/epss/) | Fix with |"
+                        echo "| Package | Severity | Version | Advisory | [KEV](https://www.cisa.gov/known-exploited-vulnerabilities) | [EPSS](https://www.first.org/epss/) | Fix with |"
                         echo "|---------|----------|---------|----------|-----|------|----------|"
                       fi
                       version="\`$installed\`"

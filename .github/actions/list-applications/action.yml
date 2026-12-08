@@ -3,7 +3,7 @@ description: >-
   Works out which applications a project runs and what each is made of, so CI and Dependency-Track build the same
   SBOMs. On Upsun, the applications are the ones in its config. Otherwise the project is Dockerized, and the
   applications are the images we build. An application is made of its image, if it has one, and the lockfiles
-  assigned to it.
+  assigned to it. A lockfile under .docker/<name>/ belongs to the application or image of that name.
 inputs:
   PROJECT_DIR:
     required: false
@@ -76,12 +76,17 @@ runs:
             (if type == "array" then . else to_entries | map(.value + {name: .key}) end) |
             map({name, type: (.type // ""), root: (.source.root // "/" | ltrimstr("/") | rtrimstr("/"))})
           ' <<< "$CONFIG")
-          # A lockfile belongs to the application whose source root holds it. When roots tie (e.g. a Node service
+          # A lockfile under .docker/<name>/ belongs to the application of that name, for applications built from
+          # another package (such as agent-server from pimcore-agent-bundle) whose resolved lockfile is committed there.
+          # Otherwise it belongs to the application whose source root holds it. When roots tie (e.g. a Node service
           # deployed from the repository root), the PHP application gets it, since it serves the compiled frontends.
           lockfiles=$(jq -c --argjson apps "$apps" '
             map(. as $lockfile | . + {app: (
-              [$apps[] | select(.root as $root | $root == "" or ($lockfile.path | startswith($root + "/")))] |
-              max_by([(.root | length), (.type | startswith("php"))]) | .name // null
+              ([$apps[] | select(.name as $name | $lockfile.folder | . == ".docker/\($name)" or startswith(".docker/\($name)/"))] |
+                first | .name) //
+              ([$apps[] | select(.root as $root | $root == "" or ($lockfile.path | startswith($root + "/")))] |
+                max_by([(.root | length), (.type | startswith("php"))]) | .name) //
+              null
             )})
           ' <<< "$LOCKFILES")
           jq -r '.[] | select(.app == null) | "\(.path) is outside every application, so it is not scanned"' <<< "$lockfiles"
@@ -90,10 +95,16 @@ runs:
             "\(.name) has no lockfiles, so it is not scanned"' <<< "$apps"
           images='[]'
         else
-          # The php image serves the compiled frontends, whose npm packages its SBOM can't see
-          lockfiles=$(jq -c 'map(. + {app: "php"})' <<< "$LOCKFILES")
           # Only the images we build are listed for now, not services that run third-party images
           images=$(jq -c 'map({name, image: (.ref // .name)})' <<< "$IMAGES")
+          # A lockfile under .docker/<name>/ is installed in the image of that name, so its SBOM already holds it.
+          # The php image serves the compiled frontends, whose npm packages its SBOM can't see, so it gets the rest.
+          lockfiles=$(jq -c --argjson images "$images" '
+            map(.folder as $folder | . + {image: ([$images[].name | select(. as $name |
+              $folder == ".docker/\($name)" or ($folder | startswith(".docker/\($name)/")))] | first)})
+          ' <<< "$LOCKFILES")
+          jq -r '.[] | select(.image) | "\(.path) is installed in the \(.image) image, whose SBOM already holds it"' <<< "$lockfiles"
+          lockfiles=$(jq -c 'map(select(.image | not) | del(.image) + {app: "php"})' <<< "$lockfiles")
         fi
 
         applications=$(jq -c --argjson lockfiles "$lockfiles" '
