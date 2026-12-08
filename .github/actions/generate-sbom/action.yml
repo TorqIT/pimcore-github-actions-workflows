@@ -33,6 +33,9 @@ runs:
 
     - name: Generate SBOM
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      env:
+        # Frontends are compiled, so their devDependencies ship in the bundle; Composer's dev packages aren't installed
+        TRIVY_INCLUDE_DEV_DEPS: ${{ inputs.SCAN_TYPE == 'fs' && !endsWith(inputs.SCAN_REF, 'composer.lock') }}
       with:
         version: "v0.76.2"
         scan-type: ${{ inputs.SCAN_TYPE }}
