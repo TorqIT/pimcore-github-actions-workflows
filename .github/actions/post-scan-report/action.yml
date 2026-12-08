@@ -45,23 +45,14 @@ runs:
         path: ./scan-results
       continue-on-error: true
 
+    # Each application's result files are named after it, so they can share one directory
     - name: Download Trivy results
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         pattern: trivy-results-*-${{ steps.ref-slug.outputs.slug }}
-        path: ./trivy-downloads
+        path: ./trivy-results
+        merge-multiple: true
       continue-on-error: true
-
-    - name: Name Trivy results by application
-      shell: bash
-      env:
-        SUFFIX: -${{ steps.ref-slug.outputs.slug }}
-      run: |
-        for dir in ./trivy-downloads/trivy-results-*; do
-          [ -d "$dir" ] || continue
-          name=${dir##*/}
-          mv "$dir" "./${name%"$SUFFIX"}"
-        done
 
     - name: Post security scan results to PR
       shell: bash
@@ -135,7 +126,7 @@ runs:
         trivy_outcomes=()
         trivy_contents=()
         for name in "${trivy_names[@]}"; do
-          trivy_outcomes+=("$(cat "./trivy-results-${name}/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")")
+          trivy_outcomes+=("$(cat "./trivy-results/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")")
           trivy_contents+=("$(jq -r --arg name "$name" --argjson lockfiles "$LOCKFILES" '
             [
               (.[] | select(.name == $name and .image != "") | "Docker image"),
@@ -239,8 +230,8 @@ runs:
                 else
                   echo "Fix OS packages in the Dockerfile, and Composer or npm packages in their lockfile. Location shows where each package was found."
                   echo ""
-                  trivy_json="./trivy-results-${name}/trivy-${name}.json"
-                  trivy_assessment=$(assessment_file "./trivy-results-${name}/trivy-${name}-assessment.json")
+                  trivy_json="./trivy-results/trivy-${name}.json"
+                  trivy_assessment=$(assessment_file "./trivy-results/trivy-${name}-assessment.json")
                   trivy_failed=true
                   if [ -z "$trivy_ignore_id" ]; then
                     trivy_ignore_id=$(jq -r '[.[] | select(.blocking) | .id] | first // empty' "$trivy_assessment" 2>/dev/null || true)
