@@ -288,7 +288,7 @@ runs:
                            Folder: ($result.Target | if test("/") then sub("/[^/]*$"; "") else "." end),
                            Location: (if $result.Class == "os-pkgs"
                                       then (($result.Target | capture("\\((?<os>[^)]+)\\)$") | .os) // $result.Type)
-                                      else ($result.Target | sub("/package\\.json$"; "")) end)}] |
+                                      else ($result.Target | sub("/package\\.json$"; "") | if test("/") then . else "./" + . end) end)}] |
                     group_by([.PkgName, .InstalledVersion, .Location]) |
                     map(
                       (map(.VulnerabilityID) | unique) as $ids |
