@@ -274,7 +274,7 @@ runs:
                       (if .folder == "." then "" else " --prefix \(.folder)" end) as $prefix |
                       if .fix == "-" then "-"
                       elif .class == "os-pkgs" then "Update the base image"
-                      elif .type == "composer" then
+                      elif .type == "composer" or .type == "composer-vendor" then
                         if $same_line then "`composer update \(.pkg) -W`"
                         elif .direct then "`composer require \(.pkg):^\(.fix) -W`"
                         else "`composer why-not \(.pkg) \(.fix)`" end
