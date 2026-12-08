@@ -244,8 +244,6 @@ runs:
                   echo "Trivy couldn't scan this application. Refer to the [action logs]($LOGS_URL) for details."
                   echo ""
                 else
-                  echo "Fix OS packages in the Dockerfile, and Composer or npm packages in their lockfile. Location shows where each package was found."
-                  echo ""
                   trivy_json="./trivy-results/trivy-${name}.json"
                   trivy_assessment=$(assessment_file "./trivy-results/trivy-${name}-assessment.json")
                   trivy_failed=true
@@ -274,8 +272,26 @@ runs:
                       elif (.VulnerabilityID | startswith("GHSA-")) then "[\(.VulnerabilityID)](https://github.com/advisories/\(.VulnerabilityID))"
                       elif .PrimaryURL then "[\(.VulnerabilityID)](\(.PrimaryURL))"
                       else .VulnerabilityID end;
+                    # The versions a caret constraint on v allows: the same major, or the same minor below 1.0
+                    def caret_line(v): norm(v) as $p | if $p[0] == 0 then $p[0:2] else $p[0:1] end;
+                    def fix_with:
+                      (caret_line(.fix) == caret_line(.installed)) as $same_line |
+                      (if .folder == "." then "" else " --prefix \(.folder)" end) as $prefix |
+                      if .fix == "-" then "-"
+                      elif .class == "os-pkgs" then "Update the base image"
+                      elif .type == "composer" then
+                        if $same_line then "`composer update \(.pkg) -W`"
+                        elif .direct then "`composer require \(.pkg):^\(.fix) -W`"
+                        else "`composer why-not \(.pkg) \(.fix)`" end
+                      elif .type == "npm" then
+                        if $same_line then "`npm update \(.pkg)\($prefix)`"
+                        elif .direct then "`npm install \(.pkg)@^\(.fix)\($prefix)`"
+                        else "Add `\"overrides\": {\"\(.pkg)\": \"^\(.fix)\"}` to `\(if .folder == "." then "" else .folder + "/" end)package.json`" end
+                      else "-" end;
                     [.Results[]? | . as $result | .Vulnerabilities[]? |
-                      . + {Location: (if $result.Class == "os-pkgs"
+                      . + {Class: $result.Class, Type: $result.Type,
+                           Folder: ($result.Target | if test("/") then sub("/[^/]*$"; "") else "." end),
+                           Location: (if $result.Class == "os-pkgs"
                                       then (($result.Target | capture("\\((?<os>[^)]+)\\)$") | .os) // $result.Type)
                                       else ($result.Target | sub("/package\\.json$"; "")) end)}] |
                     group_by([.PkgName, .InstalledVersion, .Location]) |
@@ -290,27 +306,32 @@ runs:
                         pkg: .[0].PkgName,
                         installed: .[0].InstalledVersion,
                         location: .[0].Location,
+                        class: .[0].Class,
+                        type: .[0].Type,
+                        folder: .[0].Folder,
+                        direct: any(.[]; .Direct == true),
                         severity: (map(.Severity) | min_by(sev_rank)),
                         # A single upgrade has to clear every advisory, hence the highest per-advisory fix.
                         fix: ([$vulns[] | min_fix] | map(select(. != null)) | sort_by(norm(.)) | last // "-"),
                         advisories: (($vulns[0:3] | map(advisory_link) | join(", ")) +
                                      (if ($ids | length) > 3 then " _+\(($ids | length) - 3) more_" else "" end))
-                      }
+                      } |
+                      .fix_with = fix_with
                     ) |
                     map(select(shown(.severity; {blocking}))) |
                     sort_by((.severity | sev_rank), .pkg, .location) |
                     .[] |
-                    [.pkg, .severity, .installed, .fix, .advisories, .kev, .epss, .location] |
+                    [.pkg, .severity, .installed, .fix, .advisories, .kev, .epss, .location, .fix_with] |
                     @tsv
                     ' "$trivy_json" 2>/dev/null || echo "")
                   fi
                   if [ -n "$rows" ]; then
                     max_rows=50
                     row_count=$(wc -l <<< "$rows")
-                    echo "| Package | Severity | Installed | Fix ≥ | Advisory | KEV | [EPSS](https://www.first.org/epss/) | Location |"
-                    echo "|---------|----------|-----------|-------|----------|-----|------|----------|"
-                    while IFS=$'\t' read -r pkg severity installed fix_ver advisories kev epss location; do
-                      echo "| \`$pkg\` | $severity | \`$installed\` | \`$fix_ver\` | $advisories | $kev | $epss | \`$location\` |"
+                    echo "| Package | Severity | Installed | Fix ≥ | Advisory | KEV | [EPSS](https://www.first.org/epss/) | Location | Fix with |"
+                    echo "|---------|----------|-----------|-------|----------|-----|------|----------|----------|"
+                    while IFS=$'\t' read -r pkg severity installed fix_ver advisories kev epss location fix_with; do
+                      echo "| \`$pkg\` | $severity | \`$installed\` | \`$fix_ver\` | $advisories | $kev | $epss | \`$location\` | $fix_with |"
                     done <<< "$(head -n "$max_rows" <<< "$rows")"
                     if [ "$row_count" -gt "$max_rows" ]; then
                       echo ""

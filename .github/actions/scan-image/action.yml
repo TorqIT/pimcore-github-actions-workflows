@@ -60,6 +60,23 @@ runs:
       run: |
         jq '[.Results[]?.Vulnerabilities[]? | {id: .VulnerabilityID, severity: .Severity}]' "$RESULTS_FILE" > "$FINDINGS_FILE"
 
+    # Scanning an SBOM loses which packages each lockfile requires directly, which the report needs to suggest a fix
+    - name: Mark direct dependencies
+      if: steps.trivy-scan.outcome == 'success'
+      shell: bash
+      env:
+        RESULTS_FILE: trivy-${{ inputs.NAME }}.json
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+      run: |
+        jq --slurpfile sbom "$SBOM_PATH" '
+          ($sbom[0].components // [] | map(select(.type == "application") | {key: .["bom-ref"], value: .name}) | from_entries) as $lockfiles |
+          (reduce ($sbom[0].dependencies // [] | .[] | select($lockfiles[.ref])) as $dep ({}; .[$lockfiles[$dep.ref]] += $dep.dependsOn)) as $direct |
+          .Results |= (if . then map(.Target as $target | if .Vulnerabilities then
+            .Vulnerabilities |= map(. + {Direct: (.PkgIdentifier.BOMRef | IN(($direct[$target] // [])[]))})
+          else . end) else . end)
+        ' "$RESULTS_FILE" > "$RESULTS_FILE.marked"
+        mv "$RESULTS_FILE.marked" "$RESULTS_FILE"
+
     - name: Assess vulnerabilities
       id: assess
       if: steps.trivy-scan.outcome == 'success'
