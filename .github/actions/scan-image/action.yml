@@ -17,7 +17,7 @@ inputs:
   TRIVYIGNORE_PATH:
     required: false
     default: ""
-    description: "Path to .trivyignore.yaml file (e.g. ./.trivyignore.yaml)"
+    description: "Path to the Trivy ignore file, if the project has one"
 
 runs:
   using: "composite"

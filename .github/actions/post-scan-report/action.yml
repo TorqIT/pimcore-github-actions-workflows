@@ -23,10 +23,6 @@ inputs:
   GITHUB_TOKEN:
     required: true
     description: "GitHub token for posting PR comments (requires pull-requests: write)"
-  TRIVYIGNORE_PATH:
-    required: false
-    default: ""
-    description: "The .trivyignore.yaml path passed to Trivy, used in ignore instructions"
 
 runs:
   using: "composite"
@@ -67,26 +63,16 @@ runs:
         PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
         REF: ${{ inputs.REF }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
-        TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
       run: |
         semgrep_outcome="$SEMGREP_OUTCOME"
 
         ignore_expiry=$(date -u -d '+90 days' +%F)
 
-        project_path() {
-          local path="${1#./}"
-          echo "${path#./}"
-        }
-
         print_trivy_ignore_hint() {
-          local ignore_path advisory_id="${1:-CVE-xxxx-xxxxx}"
-          ignore_path=$(project_path "${TRIVYIGNORE_PATH:-./.trivyignore.yaml}")
+          local advisory_id="${1:-CVE-xxxx-xxxxx}"
           printf '%s\n' '<details>' '<summary>How to ignore a vulnerability</summary>' ''
-          printf '%s\n' "If a vulnerability does not affect this project, add it to \`$ignore_path\`:" ''
+          printf '%s\n' "If a vulnerability does not affect this project, add it to \`.trivyignore.yaml\` at the repository root:" ''
           printf '%s\n' '```yaml' 'vulnerabilities:' "  - id: $advisory_id" '    statement: Why this does not affect us' "    expired_at: $ignore_expiry" '```' ''
-          if [ -z "$TRIVYIGNORE_PATH" ]; then
-            printf '%s\n' "This workflow is not reading an ignore file yet: also pass \`TRIVYIGNORE_PATH: ./.trivyignore.yaml\` to the CI workflow." ''
-          fi
           printf '%s\n' "The exception stops applying after \`expired_at\`." '' '</details>' ''
         }
         # Risk of a table row from the assessments of its advisories (see the assess-vulnerabilities action)
