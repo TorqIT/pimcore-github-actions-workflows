@@ -101,7 +101,7 @@ runs:
                     elif $in_kev then "[**Yes**](https://www.cisa.gov/known-exploited-vulnerabilities-catalog?search_api_fulltext=\($in_kev.cve))"
                     else "No" end),
               epss: (if $top_epss == null then "-"
-                     else "[\($top_epss.epss * 1000 | round / 10)%](https://api.first.org/data/v1/epss?cve=\($top_epss.cve))" end)
+                     else "[\($top_epss.epss * 1000 | round / 10)%](https://app.opencve.io/cve/\($top_epss.cve))" end)
             };
           # Only what fails CI is reported: every CRITICAL and HIGH, and a MEDIUM only when the assessment says it fails
           def shown($severity; $risk): $severity != "MEDIUM" or $risk.blocking;
@@ -307,7 +307,7 @@ runs:
                   if [ -n "$rows" ]; then
                     max_rows=50
                     row_count=$(wc -l <<< "$rows")
-                    echo "| Package | Severity | Installed | Fix ≥ | Advisory | KEV | EPSS | Location |"
+                    echo "| Package | Severity | Installed | Fix ≥ | Advisory | KEV | [EPSS](https://www.first.org/epss/) | Location |"
                     echo "|---------|----------|-----------|-------|----------|-----|------|----------|"
                     while IFS=$'\t' read -r pkg severity installed fix_ver advisories kev epss location; do
                       echo "| \`$pkg\` | $severity | \`$installed\` | \`$fix_ver\` | $advisories | $kev | $epss | \`$location\` |"
