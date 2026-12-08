@@ -527,6 +527,7 @@ jobs:
         with:
           PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
           PROJECT_REPOSITORY_REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          SUBMODULES: ${{ inputs.SUBMODULES }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
           GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
@@ -569,7 +570,7 @@ jobs:
     name: Post security scan results to PR
     runs-on: ${{ inputs.RUNNER }}
     needs: [sast, applications, scan]
-    if: (success() || failure()) && github.event_name == 'pull_request' && inputs.POST_SCAN_RESULTS_TO_PR
+    if: "!cancelled() && github.event_name == 'pull_request' && inputs.POST_SCAN_RESULTS_TO_PR"
     steps:
       - name: Checkout workflow repository to use composite actions
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

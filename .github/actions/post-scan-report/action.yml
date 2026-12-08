@@ -115,8 +115,7 @@ runs:
           case "$1" in
             success) echo "✅ Passed" ;;
             failure) echo "❌ Failed" ;;
-            skipped) echo "❌ Skipped" ;;
-            *) echo "⚠️ Unknown" ;;
+            *) echo "❌ Not scanned" ;;
           esac
         }
 
@@ -124,23 +123,34 @@ runs:
         project="${PROJECT_REPOSITORY##*/}"
         mapfile -t trivy_names < <(jq -r '.[].name' <<< "$APPLICATIONS")
         trivy_outcomes=()
-        trivy_contents=()
+        trivy_statuses=()
+        trivy_lockfiles=()
         for name in "${trivy_names[@]}"; do
-          trivy_outcomes+=("$(cat "./trivy-results/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")")
-          trivy_contents+=("$(jq -r --arg name "$name" --argjson lockfiles "$LOCKFILES" '
-            [
-              (.[] | select(.name == $name and .image != "") | "Docker image"),
-              ($lockfiles[] | select(.app == $name) | "`\(.path)`")
-            ] | join("<br>")
-          ' <<< "$APPLICATIONS")")
+          outcome=$(cat "./trivy-results/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")
+          counts=$(jq -r '
+            [.[] | select(.blocking) | .severity] | group_by(.) |
+            sort_by(.[0] | if . == "CRITICAL" then 0 elif . == "HIGH" then 1 else 2 end) |
+            map("\(length) \(.[0])") | join(", ")
+          ' "./trivy-results/trivy-${name}-assessment.json" 2>/dev/null || true)
+          # A failure with no findings that fail CI means Trivy itself errored
+          if [ "$outcome" = failure ] && [ -z "$counts" ]; then
+            outcome=error
+          fi
+          trivy_outcomes+=("$outcome")
+          if [ "$outcome" = failure ]; then
+            trivy_statuses+=("❌ $counts")
+          else
+            trivy_statuses+=("$(status_icon "$outcome")")
+          fi
+          trivy_lockfiles+=("$(jq -r --arg name "$name" '[.[] | select(.app == $name) | "`\(.path)`"] | if length > 0 then join("<br>") else "-" end' <<< "$LOCKFILES")")
         done
 
         failure_count=0
-        if [ "$semgrep_outcome" = "failure" ] || [ "$semgrep_outcome" = "skipped" ]; then
+        if [ "$semgrep_outcome" != "success" ]; then
           failure_count=1
         fi
         for i in "${!trivy_names[@]}"; do
-          if [ "${trivy_outcomes[$i]}" = "failure" ] || [ "${trivy_outcomes[$i]}" = "skipped" ]; then
+          if [ "${trivy_outcomes[$i]}" != "success" ]; then
             failure_count=$((failure_count + 1))
           fi
         done
@@ -161,11 +171,14 @@ runs:
           fi
           echo ""
 
-          echo "| Scan | Contents | Status |"
-          echo "|------|----------|--------|"
-          echo "| Semgrep SAST | Source code | $(status_icon "$semgrep_outcome") |"
+          echo "| Scan | Status |"
+          echo "|------|--------|"
+          echo "| Semgrep SAST | $(status_icon "$semgrep_outcome") |"
+          echo ""
+          echo "| Application | Lockfiles | Trivy |"
+          echo "|-------------|-----------|-------|"
           for i in "${!trivy_names[@]}"; do
-            echo "| ${project}-${trivy_names[$i]} | ${trivy_contents[$i]} | $(status_icon "${trivy_outcomes[$i]}") |"
+            echo "| ${project}-${trivy_names[$i]} | ${trivy_lockfiles[$i]} | ${trivy_statuses[$i]} |"
           done
 
           if [ "$failure_count" -gt 0 ]; then
@@ -219,13 +232,16 @@ runs:
               name="${trivy_names[$j]}"
               label="${project}-${name}"
               t_outcome="${trivy_outcomes[$j]}"
-              if [ "$t_outcome" = "failure" ] || [ "$t_outcome" = "skipped" ]; then
+              if [ "$t_outcome" != "success" ]; then
                 echo ""
-                echo "<details>"
+                if [ "$t_outcome" = "failure" ]; then echo "<details open>"; else echo "<details>"; fi
                 echo "<summary><strong>$label</strong></summary>"
                 echo ""
                 if [ "$t_outcome" = "skipped" ]; then
                   echo "The Trivy scan was skipped because this application's SBOM couldn't be generated (an image build or a lockfile SBOM failed). Refer to the [action logs]($LOGS_URL) for details."
+                  echo ""
+                elif [ "$t_outcome" != "failure" ]; then
+                  echo "Trivy couldn't scan this application. Refer to the [action logs]($LOGS_URL) for details."
                   echo ""
                 else
                   echo "Fix OS packages in the Dockerfile, and Composer or npm packages in their lockfile. Location shows where each package was found."
