@@ -333,12 +333,11 @@ runs:
                         current_location="$location"
                         echo "**\`$location\`**"
                         echo ""
-                        echo "| Package | Severity | Version | Advisory | [KEV](https://www.cisa.gov/known-exploited-vulnerabilities) | [EPSS](https://www.first.org/epss/) | Fix with |"
-                        echo "|---------|----------|---------|----------|-----|------|----------|"
+                        echo "| Package | Severity | Fixed in | Advisory | [KEV](https://www.cisa.gov/known-exploited-vulnerabilities) | [EPSS](https://www.first.org/epss/) | Fix with |"
+                        echo "|---------|----------|----------|----------|-----|------|----------|"
                       fi
-                      version="\`$installed\`"
-                      if [ "$fix_ver" != "-" ]; then version="$version → \`$fix_ver\`"; fi
-                      echo "| \`$pkg\` | $severity | $version | $advisories | $kev | $epss | $fix_with |"
+                      if [ "$fix_ver" != "-" ]; then fix_ver="\`$fix_ver\`"; fi
+                      echo "| \`$pkg@$installed\` | $severity | $fix_ver | $advisories | $kev | $epss | $fix_with |"
                     done <<< "$(head -n "$max_rows" <<< "$rows")"
                     if [ "$row_count" -gt "$max_rows" ]; then
                       echo ""
