@@ -80,6 +80,9 @@ on:
       TORQ_GITHUB_TOKEN:
         required: false
         description: "For private project checkout / pulling private image SBOM targets"
+      REGISTRY_SECRET_USERNAME:
+        required: false
+        description: "Username for REGISTRY, for when it's kept as a secret (e.g. an Azure service principal ID); overrides REGISTRY_USERNAME"
       REGISTRY_PASSWORD:
         required: false
         description: "Password for REGISTRY; defaults to TORQ_GITHUB_TOKEN or the GitHub token, for ghcr.io"
@@ -230,7 +233,7 @@ jobs:
           REF: ${{ matrix.app.image }}
           ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
           REGISTRY: ${{ inputs.REGISTRY }}
-          REGISTRY_USERNAME: ${{ inputs.REGISTRY_USERNAME }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_SECRET_USERNAME || inputs.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || secrets.TORQ_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Merge ${{ matrix.app.name }} lockfile SBOMs
