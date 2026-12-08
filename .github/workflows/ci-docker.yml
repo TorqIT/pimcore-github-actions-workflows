@@ -313,7 +313,6 @@ jobs:
       applications: ${{ steps.applications.outputs.APPLICATIONS }}
       lockfiles: ${{ steps.applications.outputs.LOCKFILES }}
       images: ${{ steps.images.outputs.images }}
-      trivyignore: ${{ steps.trivyignore.outputs.path }}
     steps:
       - name: Checkout workflow repository to use composite actions
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -344,30 +343,6 @@ jobs:
         env:
           REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
         run: echo "slug=$(echo "$REF" | tr '/' '-')" >> "$GITHUB_OUTPUT"
-
-      - name: Find the Trivy ignore file
-        id: trivyignore
-        env:
-          TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
-        run: |
-          if [ -n "$TRIVYIGNORE_PATH" ]; then
-            if [ ! -f "$TRIVYIGNORE_PATH" ]; then
-              echo "::error::TRIVYIGNORE_PATH is $TRIVYIGNORE_PATH, but the project has no such file"
-              exit 1
-            fi
-            path="$TRIVYIGNORE_PATH"
-          elif [ -f .trivyignore.yaml ]; then
-            path=./.trivyignore.yaml
-            if [ -f .trivyignore ]; then
-              echo "::warning::Trivy reads .trivyignore.yaml, so the entries in .trivyignore are not applied. Move them into .trivyignore.yaml"
-            fi
-          elif [ -f .trivyignore ]; then
-            path=./.trivyignore
-          else
-            path=""
-          fi
-          echo "Trivy ignore file: ${path:-none}"
-          echo "path=$path" >> "$GITHUB_OUTPUT"
 
       - name: List the images we build
         id: images
@@ -439,7 +414,6 @@ jobs:
           SCAN_REF: ${{ matrix.lockfile.path }}
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
 
-  # Upsun projects build the images too, since developers run them locally
   build:
     name: Build ${{ matrix.name }} image
     runs-on: ${{ inputs.RUNNER }}
@@ -510,7 +484,6 @@ jobs:
           PUSH: false
           LOAD: true
 
-      # Scanned by the scan job, once merged with its application's lockfile SBOMs. Upsun doesn't deploy the images
       - name: Generate ${{ matrix.name }} image SBOM
         if: needs.applications.outputs.type == 'docker'
         uses: ./reusable-workflow/.github/actions/generate-sbom
@@ -555,33 +528,14 @@ jobs:
         with:
           version: "1.7"
 
-      - name: Download ${{ matrix.app.name }} image SBOM
-        id: image
-        if: matrix.app.image != ''
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: sbom-${{ matrix.app.name }}-${{ needs.applications.outputs.slug }}
-
-      - name: Merge ${{ matrix.app.name }} lockfile SBOMs
-        id: merge
-        if: steps.image.outcome != 'failure'
-        continue-on-error: true
-        uses: ./reusable-workflow/.github/actions/merge-sboms
-        with:
-          SBOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
-          APP: ${{ matrix.app.name }}
-          LOCKFILES: ${{ needs.applications.outputs.lockfiles }}
-          ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
-
-      - name: Scan ${{ matrix.app.name }} SBOM
-        uses: ./reusable-workflow/.github/actions/scan-image
+      - name: Scan ${{ matrix.app.name }}
+        uses: ./reusable-workflow/.github/actions/scan-application
         with:
           NAME: ${{ matrix.app.name }}
-          SBOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
+          IMAGE: ${{ matrix.app.image }}
+          LOCKFILES: ${{ needs.applications.outputs.lockfiles }}
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
-          SKIP_SCAN: ${{ steps.image.outcome == 'failure' || steps.merge.outcome != 'success' }}
-          TRIVYIGNORE_PATH: ${{ needs.applications.outputs.trivyignore }}
+          TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
 
   post-scan-report:
     name: Post security scan results to PR
