@@ -181,6 +181,22 @@ runs:
             echo "| ${project}-${trivy_names[$i]} | ${trivy_lockfiles[$i]} | ${trivy_statuses[$i]} |"
           done
 
+          abandoned_rows=$(for name in "${trivy_names[@]}"; do
+            jq -c --arg app "${project}-${name}" '.[] | . + {app: $app}' "./trivy-results/trivy-${name}-abandoned.json" 2>/dev/null || true
+          done | jq -rs 'group_by(.name) | .[] | [.[0].name, (.[0].replacement // "-"), (map(.app) | join(", "))] | @tsv')
+          if [ -n "$abandoned_rows" ]; then
+            echo ""
+            echo "> [!WARNING]"
+            echo "> **$(wc -l <<< "$abandoned_rows") Composer package(s) are abandoned.** These don't fail CI, but should be replaced when convenient."
+            echo ""
+            echo "| Package | Replacement | Applications |"
+            echo "|---------|-------------|--------------|"
+            while IFS=$'\t' read -r pkg replacement apps; do
+              if [ "$replacement" = "-" ]; then replacement="_none suggested_"; else replacement="\`$replacement\`"; fi
+              echo "| \`$pkg\` | $replacement | $apps |"
+            done <<< "$abandoned_rows"
+          fi
+
           if [ "$failure_count" -gt 0 ]; then
             echo ""
             echo "---"

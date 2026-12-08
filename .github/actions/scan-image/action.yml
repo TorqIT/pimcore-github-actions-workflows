@@ -85,6 +85,25 @@ runs:
         FINDINGS_FILE: trivy-${{ inputs.NAME }}-findings.json
         OUTPUT_FILE: trivy-${{ inputs.NAME }}-assessment.json
 
+    # Trivy doesn't report abandoned packages
+    - name: Find abandoned Composer packages
+      if: inputs.SKIP_SCAN != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+        ABANDONED_FILE: trivy-${{ inputs.NAME }}-abandoned.json
+      run: |
+        set -euo pipefail
+        jq -r '[.components[]? | .purl // empty | select(startswith("pkg:composer/")) | ltrimstr("pkg:composer/") | sub("@.*$"; "")] | unique | .[]' "$SBOM_PATH" |
+          xargs -r -P 8 -I {} sh -c '
+            curl -fsS --retry 2 "https://repo.packagist.org/p2/$1.json" 2>/dev/null |
+              jq -c --arg name "$1" "(.packages[\$name][0].abandoned // false) as \$a | select(\$a != false) |
+                {name: \$name, replacement: (if \$a == true then null else \$a end)}" || true
+          ' _ {} |
+          jq -s 'sort_by(.name)' > "$ABANDONED_FILE"
+        jq -r '.[] | "\(.name) is abandoned\(if .replacement then "; use \(.replacement) instead" else "" end)"' "$ABANDONED_FILE"
+
     - name: Record Trivy outcome
       id: outcome
       if: always()
@@ -105,6 +124,7 @@ runs:
           trivy-${{ inputs.NAME }}.json
           trivy-${{ inputs.NAME }}-assessment.json
           trivy-${{ inputs.NAME }}-status.txt
+          trivy-${{ inputs.NAME }}-abandoned.json
         if-no-files-found: ignore
 
     - name: Fail if Trivy found vulnerabilities that fail CI
