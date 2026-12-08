@@ -321,7 +321,10 @@ runs:
                       .fix_with = fix_with
                     ) |
                     map(select(shown(.severity; {blocking}))) |
-                    sort_by((.severity | sev_rank), .pkg, .location) |
+                    group_by(.location) |
+                    sort_by((map(.severity | sev_rank) | min), .[0].location) |
+                    map(sort_by((.severity | sev_rank), .pkg)) |
+                    flatten |
                     .[] |
                     [.pkg, .severity, .installed, .fix, .advisories, .kev, .epss, .location, .fix_with] |
                     @tsv
@@ -330,10 +333,19 @@ runs:
                   if [ -n "$rows" ]; then
                     max_rows=50
                     row_count=$(wc -l <<< "$rows")
-                    echo "| Package | Severity | Installed | Fix ≥ | Advisory | KEV | [EPSS](https://www.first.org/epss/) | Location | Fix with |"
-                    echo "|---------|----------|-----------|-------|----------|-----|------|----------|----------|"
+                    current_location=""
                     while IFS=$'\t' read -r pkg severity installed fix_ver advisories kev epss location fix_with; do
-                      echo "| \`$pkg\` | $severity | \`$installed\` | \`$fix_ver\` | $advisories | $kev | $epss | \`$location\` | $fix_with |"
+                      if [ "$location" != "$current_location" ]; then
+                        if [ -n "$current_location" ]; then echo ""; fi
+                        current_location="$location"
+                        echo "**\`$location\`**"
+                        echo ""
+                        echo "| Package | Severity | Version | Advisory | KEV | [EPSS](https://www.first.org/epss/) | Fix with |"
+                        echo "|---------|----------|---------|----------|-----|------|----------|"
+                      fi
+                      version="\`$installed\`"
+                      if [ "$fix_ver" != "-" ]; then version="$version → \`$fix_ver\`"; fi
+                      echo "| \`$pkg\` | $severity | $version | $advisories | $kev | $epss | $fix_with |"
                     done <<< "$(head -n "$max_rows" <<< "$rows")"
                     if [ "$row_count" -gt "$max_rows" ]; then
                       echo ""
