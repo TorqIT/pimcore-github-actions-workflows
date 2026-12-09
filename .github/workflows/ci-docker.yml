@@ -442,10 +442,11 @@ jobs:
       - name: Install tools for workflows/actions
         uses: ./reusable-workflow/.github/actions/setup-tools
 
+      # Only Trivy reads the built images, so Dockerized projects export each one straight to an OCI layout directory
+      # (which needs the docker-container driver) rather than loading it into Docker for Trivy to export again.
+      # Upsun projects build only to check that the images still build, so they export nothing.
       - name: Set up Docker
         uses: ./reusable-workflow/.github/actions/setup-docker
-        with:
-          DRIVER: docker
 
       - name: Build ${{ matrix.name }} image
         if: matrix.name != 'agent-server'
@@ -469,6 +470,7 @@ jobs:
           NPM_RUN_CMD: ${{ matrix.npm_run_cmd }}
           PUSH: false
           TAGS: ${{ matrix.ref }}
+          OUTPUT: ${{ needs.applications.outputs.type == 'docker' && format('type=oci,tar=false,compression=uncompressed,dest={0}/image-{1}', runner.temp, matrix.name) || '' }}
 
       - name: Build agent-server image
         if: matrix.name == 'agent-server'
@@ -479,7 +481,7 @@ jobs:
           CONTAINER_REGISTRY: ci
           IMAGE: agent-server
           PUSH: false
-          LOAD: true
+          OUTPUT: ${{ needs.applications.outputs.type == 'docker' && format('type=oci,tar=false,compression=uncompressed,dest={0}/image-{1}', runner.temp, matrix.name) || '' }}
 
       - name: Generate ${{ matrix.name }} image SBOM
         if: needs.applications.outputs.type == 'docker'
@@ -488,6 +490,7 @@ jobs:
           NAME: ${{ matrix.name }}
           SCAN_TYPE: image
           SCAN_REF: ${{ matrix.ref }}
+          IMAGE_LAYOUT: ${{ runner.temp }}/image-${{ matrix.name }}
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
 
   scan:

@@ -10,6 +10,10 @@ inputs:
   SCAN_REF:
     required: true
     description: "The image reference (for 'image') or lockfile path (for 'fs') to generate the SBOM from"
+  IMAGE_LAYOUT:
+    required: false
+    default: ""
+    description: "(Optional) Directory holding the image as an OCI layout, read instead of fetching SCAN_REF from Docker or a registry"
   ARTIFACT_SUFFIX:
     required: true
     description: "Suffix appended to the artifact name, typically the ref slug"
@@ -43,6 +47,7 @@ runs:
         skip-setup-trivy: true
         scan-type: ${{ inputs.SCAN_TYPE }}
         scan-ref: ${{ inputs.SCAN_REF }}
+        input: ${{ inputs.IMAGE_LAYOUT }}
         format: "cyclonedx"
         output: "sbom-${{ inputs.NAME }}.cdx.json"
         # Generating an SBOM doesn't need the vulnerability DB. Left on, the cache would also make SBOM jobs, which
