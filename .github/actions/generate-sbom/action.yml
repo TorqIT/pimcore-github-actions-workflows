@@ -1,15 +1,15 @@
 name: "Generate SBOM"
-description: "Generates a CycloneDX SBOM with Trivy of a built image or of the lockfiles (composer.lock, package-lock.json, etc.) in a directory, and uploads it as an artifact"
+description: "Generates a CycloneDX SBOM with Trivy of a built image or of a lockfile (composer.lock, package-lock.json, etc.), and uploads it as an artifact"
 inputs:
   NAME:
     required: true
-    description: "Short name used in the SBOM file and artifact names (e.g. php, supervisord, dependencies)"
+    description: "Short name used in the SBOM file and artifact names (e.g. php, supervisord)"
   SCAN_TYPE:
     required: true
-    description: "'image' to generate the SBOM from a built image, or 'fs' to generate it from the lockfiles in a directory"
+    description: "'image' to generate the SBOM from a built image, or 'fs' to generate it from a lockfile"
   SCAN_REF:
     required: true
-    description: "The image reference (for 'image') or directory (for 'fs') to generate the SBOM from"
+    description: "The image reference (for 'image') or lockfile path (for 'fs') to generate the SBOM from"
   ARTIFACT_SUFFIX:
     required: true
     description: "Suffix appended to the artifact name, typically the ref slug"
@@ -40,11 +40,8 @@ runs:
         format: "cyclonedx"
         output: "sbom-${{ inputs.NAME }}.cdx.json"
         # Composer packages ship package.json files for their prebuilt assets with placeholder versions (often 0.0.1);
-        # they're already covered by the Composer package version, and npm lockfiles are covered by the dependencies SBOM
+        # they're already covered by the Composer package version, and the project's npm packages by its lockfile SBOMs
         skip-files: ${{ inputs.SCAN_TYPE == 'image' && '**/vendor/**/package.json,**/bundles/**/package.json' || '' }}
-        # The workflow repository is checked out into reusable-workflow; vendor and node_modules hold installed copies of
-        # what the lockfiles already describe
-        skip-dirs: ${{ inputs.SCAN_TYPE == 'fs' && 'reusable-workflow,**/vendor,**/node_modules' || '' }}
         timeout: "15m"
 
     - name: Upload SBOM artifact

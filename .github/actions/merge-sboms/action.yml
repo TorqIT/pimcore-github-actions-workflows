@@ -10,10 +10,10 @@ inputs:
     description: "The SBOM to merge into, replaced by the merged SBOM. Created when it doesn't exist"
   APP:
     required: true
-    description: "Application whose lockfiles to merge, as assigned by the workflow's prepare job"
+    description: "Application whose lockfiles to merge"
   LOCKFILES:
     required: true
-    description: "JSON array of lockfiles from the prepare job: {path, id, app}"
+    description: "JSON array of {path, id, app} lockfiles (see the list-applications action)"
   ARTIFACT_SUFFIX:
     required: true
     description: "Suffix of the lockfile SBOM artifacts' names"

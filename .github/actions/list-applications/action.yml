@@ -95,7 +95,7 @@ runs:
             "\(.name) has no lockfiles, so it is not scanned"' <<< "$apps"
           images='[]'
         else
-          # Only the images we build are listed for now, not services that run third-party images
+          # Only the images we build are listed, not services that run third-party images
           images=$(jq -c 'map({name, image: (.ref // .name)})' <<< "$IMAGES")
           # A lockfile under .docker/<name>/ is installed in the image of that name, so its SBOM already holds it.
           # The php image serves the compiled frontends, whose npm packages its SBOM can't see, so it gets the rest.

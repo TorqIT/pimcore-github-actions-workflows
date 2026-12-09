@@ -247,7 +247,7 @@ on:
         required: false
         type: string
         default: ""
-        description: "Client name in Dependency-Track (e.g. ECCO). When set along with DEPENDENCY_TRACK_API_KEY, each container running after the deploy is synced to Dependency-Track"
+        description: "Client name in Dependency-Track (e.g. Acme). When set along with DEPENDENCY_TRACK_API_KEY, each deployed application is synced to Dependency-Track"
       HEALTHCHECK_ENDPOINT:
         required: false
         type: string
