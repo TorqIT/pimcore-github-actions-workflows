@@ -247,7 +247,7 @@ runs:
                   fi
                   rows=""
                   if jq empty "$trivy_json" 2>/dev/null; then
-                    rows=$(jq -r --slurpfile assess "$trivy_assessment" "$RISK_JQ"'
+                    rows=$(jq -r --slurpfile assess "$trivy_assessment" --arg app "$name" "$RISK_JQ"'
                     def norm(v):
                       (v // "" | ascii_downcase | ltrimstr("v")) as $s |
                       ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
@@ -273,21 +273,27 @@ runs:
                       (caret_line(.fix) == caret_line(.installed)) as $same_line |
                       (if .folder == "." then "" else " --prefix \(.folder)" end) as $prefix |
                       if .fix == "-" then "-"
-                      elif .class == "os-pkgs" then "Update the base image"
+                      elif .class == "os-pkgs" or (.type == "node-pkg" and (.location | startswith("/usr/"))) then "Update the base image"
                       elif .type == "composer" or .type == "composer-vendor" then
                         if $same_line then "`composer update \(.pkg) -W`"
                         elif .direct then "`composer require \(.pkg):^\(.fix) -W`"
                         else "`composer why-not \(.pkg) \(.fix)`" end
-                      elif .type == "npm" then
+                      elif .type == "npm" or .type == "node-pkg" then
                         if $same_line then "`npm update \(.pkg)\($prefix)`"
                         elif .direct then "`npm install \(.pkg)@^\(.fix)\($prefix)`"
                         else "Add `\"overrides\": {\"\(.pkg)\": \"^\(.fix)\"}` to `\(if .folder == "." then "" else .folder + "/" end)package.json`" end
                       else "-" end;
+                    # Trivy reports the npm packages installed in an image under one "Node.js" target (type node-pkg),
+                    # so each one is placed by the node_modules directory in its own path. They come from the package.json
+                    # and lockfile the image installs from, which a project commits under .docker/<image name>/.
                     [.Results[]? | . as $result | .Vulnerabilities[]? |
                       . + {Class: $result.Class, Type: $result.Type,
-                           Folder: ($result.Target | if test("/") then sub("/[^/]*$"; "") else "." end),
+                           Folder: (if $result.Type == "node-pkg" then ".docker/\($app)"
+                                    else ($result.Target | if test("/") then sub("/[^/]*$"; "") else "." end) end),
                            Location: (if $result.Class == "os-pkgs"
                                       then (($result.Target | capture("\\((?<os>[^)]+)\\)$") | .os) // $result.Type)
+                                      elif $result.Type == "node-pkg"
+                                      then "/" + ((.PkgPath // "" | capture("^(?<dir>(.*?/)?node_modules)/") | .dir) // "node_modules")
                                       else ($result.Target | sub("/package\\.json$"; "") | if test("/") then . else "./" + . end) end)}] |
                     group_by([.PkgName, .InstalledVersion, .Location]) |
                     map(
