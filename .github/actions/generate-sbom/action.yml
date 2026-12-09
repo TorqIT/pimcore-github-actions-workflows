@@ -25,8 +25,9 @@ outputs:
 runs:
   using: "composite"
   steps:
+    # Trivy copies an image out of Docker into a temporary file before reading it, which can fill the runner's disk
     - name: Free disk space before Trivy if needed
-      if: inputs.SCAN_TYPE == 'image'
+      if: inputs.SCAN_TYPE == 'image' && inputs.IMAGE_LAYOUT == ''
       shell: bash
       run: |
         FREE_GB=$(df / --output=avail -BG | tail -1 | tr -d 'G')
