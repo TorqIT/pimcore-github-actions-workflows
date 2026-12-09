@@ -31,17 +31,27 @@ runs:
           sudo swapoff -a && sudo rm -f /swapfile
         fi
 
+    - name: Install Trivy
+      uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+      with:
+        version: "v0.76.2"
+        cache: true
+
     - name: Generate SBOM
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
-        version: "v0.76.2"
+        skip-setup-trivy: true
         scan-type: ${{ inputs.SCAN_TYPE }}
         scan-ref: ${{ inputs.SCAN_REF }}
         format: "cyclonedx"
         output: "sbom-${{ inputs.NAME }}.cdx.json"
+        # Generating an SBOM doesn't need the vulnerability DB. Left on, the cache would also make SBOM jobs, which
+        # finish first, save each day's cache without the DB, so every scan job would download it again.
+        cache: false
         # Composer packages ship package.json files for their prebuilt assets with placeholder versions (often 0.0.1);
-        # they're already covered by the Composer package version, and the project's npm packages by its lockfile SBOMs
-        skip-files: ${{ inputs.SCAN_TYPE == 'image' && '**/vendor/**/package.json,**/bundles/**/package.json' || '' }}
+        # they're already covered by the Composer package version, and the project's npm packages by its lockfile SBOMs.
+        # Our images hold no Java libraries, and a jar makes Trivy download its ~1 GB Java DB to identify it.
+        skip-files: ${{ inputs.SCAN_TYPE == 'image' && '**/vendor/**/package.json,**/bundles/**/package.json,**/*.jar' || '' }}
         timeout: "15m"
 
     - name: Upload SBOM artifact
