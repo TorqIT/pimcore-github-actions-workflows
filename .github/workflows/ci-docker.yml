@@ -374,8 +374,8 @@ jobs:
           PROJECT_DIR: ${{ inputs.PIMCORE_ROOT }}
           IMAGES: ${{ steps.images.outputs.images }}
 
-  lockfiles:
-    name: Lockfile SBOM (${{ matrix.lockfile.path }})
+  lockfiles-sboms:
+    name: Build SBOM for (${{ matrix.lockfile.path }})
     needs: applications
     if: needs.applications.outputs.lockfiles != '[]'
     runs-on: ${{ inputs.RUNNER }}
@@ -411,7 +411,7 @@ jobs:
           SCAN_REF: ${{ matrix.lockfile.path }}
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
 
-  build:
+  build-images:
     name: Build ${{ matrix.name }} image
     runs-on: ${{ inputs.RUNNER }}
     needs: applications
@@ -493,10 +493,10 @@ jobs:
           IMAGE_LAYOUT: ${{ runner.temp }}/image-${{ matrix.name }}
           ARTIFACT_SUFFIX: ${{ needs.applications.outputs.slug }}
 
-  scan:
+  scan-sboms:
     name: Scan ${{ matrix.app.name }} SBOM
     runs-on: ${{ inputs.RUNNER }}
-    needs: [applications, lockfiles, build]
+    needs: [applications, lockfiles-sboms, build-images]
     if: "!cancelled() && needs.applications.result == 'success' && needs.applications.outputs.applications != '[]'"
     strategy:
       fail-fast: false
@@ -540,7 +540,7 @@ jobs:
   post-scan-report:
     name: Post security scan results to PR
     runs-on: ${{ inputs.RUNNER }}
-    needs: [sast, applications, scan]
+    needs: [sast, applications, scan-sboms]
     if: "!cancelled() && github.event_name == 'pull_request' && inputs.POST_SCAN_RESULTS_TO_PR"
     steps:
       - name: Checkout workflow repository to use composite actions
