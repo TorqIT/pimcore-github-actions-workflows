@@ -73,6 +73,10 @@ inputs:
     required: false
     description: "Whether to load the built image into the local Docker cache"
     default: "false"
+  OUTPUT:
+    required: false
+    default: ""
+    description: "(Optional) Where else to export the built image, as a buildx --output value (e.g. type=oci,tar=false,dest=<dir>)"
 
 runs:
   using: "composite"
@@ -180,6 +184,7 @@ runs:
         while IFS= read -r line; do [ -n "$line" ] && ARGS+=(--secret "$line"); done <<< '${{ steps.build-secrets.outputs.secrets }}'
         [ '${{ inputs.PUSH }}' = "true" ] && ARGS+=(--push)
         [ '${{ inputs.LOAD }}' = "true" ] && ARGS+=(--load)
+        [ -n '${{ inputs.OUTPUT }}' ] && ARGS+=(--output '${{ inputs.OUTPUT }}')
         ARGS+=(".")
 
         # Failures matching these patterns look like transient network/API errors, 

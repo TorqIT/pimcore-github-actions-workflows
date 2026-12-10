@@ -28,6 +28,10 @@ inputs:
     required: false
     default: "false"
     description: "Whether to load the built image into the local Docker cache"
+  OUTPUT:
+    required: false
+    default: ""
+    description: "(Optional) Where else to export the built image, as a buildx --output value (e.g. type=oci,tar=false,dest=<dir>)"
 outputs:
   VERSION:
     description: "The pimcore/pimcore-agent-bundle version that was built"
@@ -96,6 +100,7 @@ runs:
         cache-from: ${{ inputs.CACHE_FROM }}
         cache-to: ${{ inputs.CACHE_TO }}
         load: ${{ inputs.LOAD == 'true' }}
+        outputs: ${{ inputs.OUTPUT }}
         tags: |
           ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.IMAGE }}:latest
           ${{ inputs.CONTAINER_REGISTRY }}/${{ inputs.IMAGE }}:${{ github.run_id }}

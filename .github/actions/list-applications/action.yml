@@ -1,0 +1,117 @@
+name: "List applications"
+description: >-
+  Works out which applications a project runs and what each is made of, so CI and Dependency-Track build the same
+  SBOMs. On Upsun, the applications are the ones in its config. Otherwise the project is Dockerized, and the
+  applications are the images we build. An application is made of its image, if it has one, and the lockfiles
+  assigned to it. A lockfile under .docker/<name>/ belongs to the application or image of that name.
+inputs:
+  PROJECT_DIR:
+    required: false
+    default: "."
+    description: "Directory holding composer.lock; npm lockfiles are found anywhere under it"
+  IMAGES:
+    required: false
+    default: "[]"
+    description: "JSON array of the {name, ref} images we build, for Dockerized projects. ref defaults to name. Ignored on Upsun"
+outputs:
+  TYPE:
+    description: "How the project is deployed: upsun or docker"
+    value: ${{ steps.type.outputs.type }}
+  APPLICATIONS:
+    description: "JSON array of {name, image} applications; image is the ref of the application's image, or empty"
+    value: ${{ steps.assign.outputs.applications }}
+  LOCKFILES:
+    description: "JSON array of {path, folder, id, app} lockfiles (see the find-lockfiles action)"
+    value: ${{ steps.assign.outputs.lockfiles }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Detect deployment type
+      id: type
+      shell: bash
+      run: |
+        for file in .upsun/config.yaml .platform/applications.yaml .platform.app.yaml; do
+          if [ -f "$file" ]; then
+            echo "Upsun project ($file)"
+            echo "type=upsun" >> "$GITHUB_OUTPUT"
+            echo "config=$file" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        echo "Dockerized project"
+        echo "type=docker" >> "$GITHUB_OUTPUT"
+
+    # An image's SBOM already holds the Composer packages in its vendor directory
+    - name: Find lockfiles
+      id: lockfiles
+      uses: ./reusable-workflow/.github/actions/find-lockfiles
+      with:
+        PROJECT_DIR: ${{ inputs.PROJECT_DIR }}
+        INCLUDE_COMPOSER: ${{ steps.type.outputs.type == 'upsun' }}
+
+    - name: Read Upsun config
+      id: upsun
+      if: steps.type.outputs.type == 'upsun'
+      uses: mikefarah/yq@f2944b823f84906a127dbd29e4c2a3e60c4e550e # v4.54.3
+      with:
+        cmd: yq -o=json -I=0 '.' '${{ steps.type.outputs.config }}'
+
+    - name: Assign lockfiles to applications
+      id: assign
+      shell: bash
+      env:
+        TYPE: ${{ steps.type.outputs.type }}
+        CONFIG_FILE: ${{ steps.type.outputs.config }}
+        CONFIG: ${{ steps.upsun.outputs.result || 'null' }}
+        IMAGES: ${{ inputs.IMAGES }}
+        LOCKFILES: ${{ steps.lockfiles.outputs.LOCKFILES }}
+      run: |
+        set -euo pipefail
+        if [ "$TYPE" = upsun ]; then
+          apps=$(jq -c --arg file "$CONFIG_FILE" '
+            (if $file == ".upsun/config.yaml" then .applications
+             elif $file == ".platform.app.yaml" then [.]
+             else . end) |
+            (if type == "array" then . else to_entries | map(.value + {name: .key}) end) |
+            map({name, type: (.type // ""), root: (.source.root // "/" | ltrimstr("/") | rtrimstr("/"))})
+          ' <<< "$CONFIG")
+          # A lockfile under .docker/<name>/ belongs to the application of that name, for applications built from
+          # another package (such as agent-server from pimcore-agent-bundle) whose resolved lockfile is committed there.
+          # Otherwise it belongs to the application whose source root holds it. When roots tie (e.g. a Node service
+          # deployed from the repository root), the PHP application gets it, since it serves the compiled frontends.
+          lockfiles=$(jq -c --argjson apps "$apps" '
+            map(. as $lockfile | . + {app: (
+              ([$apps[] | select(.name as $name | $lockfile.folder | . == ".docker/\($name)" or startswith(".docker/\($name)/"))] |
+                first | .name) //
+              ([$apps[] | select(.root as $root | $root == "" or ($lockfile.path | startswith($root + "/")))] |
+                max_by([(.root | length), (.type | startswith("php"))]) | .name) //
+              null
+            )})
+          ' <<< "$LOCKFILES")
+          jq -r '.[] | select(.app == null) | "\(.path) is outside every application, so it is not scanned"' <<< "$lockfiles"
+          lockfiles=$(jq -c 'map(select(.app != null))' <<< "$lockfiles")
+          jq -r --argjson lockfiles "$lockfiles" '.[] | select(.name as $name | $lockfiles | any(.app == $name) | not) |
+            "\(.name) has no lockfiles, so it is not scanned"' <<< "$apps"
+          images='[]'
+        else
+          # Only the images we build are listed, not services that run third-party images
+          images=$(jq -c 'map({name, image: (.ref // .name)})' <<< "$IMAGES")
+          # A lockfile under .docker/<name>/ is installed in the image of that name, so its SBOM already holds it.
+          # The php image serves the compiled frontends, whose npm packages its SBOM can't see, so it gets the rest.
+          lockfiles=$(jq -c --argjson images "$images" '
+            map(.folder as $folder | . + {image: ([$images[].name | select(. as $name |
+              $folder == ".docker/\($name)" or ($folder | startswith(".docker/\($name)/")))] | first)})
+          ' <<< "$LOCKFILES")
+          jq -r '.[] | select(.image) | "\(.path) is installed in the \(.image) image, whose SBOM already holds it"' <<< "$lockfiles"
+          lockfiles=$(jq -c 'map(select(.image | not) | del(.image) + {app: "php"})' <<< "$lockfiles")
+        fi
+
+        applications=$(jq -c --argjson lockfiles "$lockfiles" '
+          . + ([$lockfiles[].app] | unique | map({name: ., image: ""})) | unique_by(.name)
+        ' <<< "$images")
+        jq -r --argjson lockfiles "$lockfiles" '.[] | .name as $name |
+          "\($name): \([(if .image != "" then "image \(.image)" else empty end), ($lockfiles[] | select(.app == $name) | .path)] | join(", "))"
+        ' <<< "$applications"
+        echo "applications=$applications" >> "$GITHUB_OUTPUT"
+        echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"

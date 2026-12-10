@@ -219,6 +219,11 @@ on:
         type: boolean
         default: false
         description: "Whether to use a GitHub App token for checking out the project repository and submodules"
+      DEPENDENCY_TRACK_CLIENT:
+        required: false
+        type: string
+        default: ""
+        description: "Client name in Dependency-Track (e.g. Acme). When set along with DEPENDENCY_TRACK_API_KEY, each deployed application is synced to Dependency-Track"
 
     secrets:
       SERVICE_PRINCIPAL_ID:
@@ -257,12 +262,18 @@ on:
       GITHUB_APP_PRIVATE_KEY:
         required: false
         description: The private key of the GitHub App used to generate a token for checking out the project repository and submodules
+      DEPENDENCY_TRACK_API_KEY:
+        required: false
+        description: API key of a Dependency-Track team with VIEW_PORTFOLIO, PORTFOLIO_MANAGEMENT, BOM_UPLOAD and PROJECT_CREATION_UPLOAD
 
 jobs:
   build-and-push-images:
     name: Build and push Pimcore Docker images
     runs-on: ${{ inputs.RUNNER }}
     environment: ${{ inputs.ENVIRONMENT }}
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+      registry: ${{ vars.CONTAINER_REGISTRY }}
 
     steps:
       - name: Checkout workflow repository to use composite actions
@@ -407,6 +418,20 @@ jobs:
           TAGS: |
             ${{ vars.CONTAINER_REGISTRY }}/${{ vars.SUPERVISORD_IMAGE || 'supervisord' }}:latest,
             ${{ vars.CONTAINER_REGISTRY }}/${{ vars.SUPERVISORD_IMAGE || 'supervisord' }}:${{ github.run_id }}
+
+      - name: List the images built
+        id: images
+        env:
+          REGISTRY: ${{ vars.CONTAINER_REGISTRY }}
+          INIT: ${{ vars.INIT_IMAGE || 'init' }}
+          PHP: ${{ vars.PHP_IMAGE || 'php' }}
+          SUPERVISORD: ${{ vars.SUPERVISORD_IMAGE || 'supervisord' }}
+          AGENT_SERVER: ${{ inputs.AGENT_SERVER && (vars.AGENT_SERVER_IMAGE || 'agent-server') || '' }}
+        run: |
+          echo "images=$(jq -nc '[
+            {name: "init", image: env.INIT}, {name: "php", image: env.PHP},
+            {name: "supervisord", image: env.SUPERVISORD}, {name: "agent-server", image: env.AGENT_SERVER}
+          ] | map(select(.image != "") | {name, ref: "\(env.REGISTRY)/\(.image):\(env.GITHUB_RUN_ID)"})')" >> "$GITHUB_OUTPUT"
 
       - name: Remove exception from Azure Container Registry firewall, if one is in place
         if: always()
@@ -618,6 +643,30 @@ jobs:
           CONTAINER_REGISTRY: ${{ vars.CONTAINER_REGISTRY }}
           CONTAINER_APP: ${{ vars.SUPERVISORD_CONTAINER_APP }}
           IMAGE: ${{ vars.SUPERVISORD_IMAGE || 'supervisord' }}
+
+  dependency-track:
+    name: Sync deployed applications to Dependency-Track
+    needs: [build-and-push-images, deploy-php-container-app-revision, deploy-supervisord-container-app-revision]
+    if: inputs.DEPENDENCY_TRACK_CLIENT != ''
+    uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/workflow-dependency-track.yml@v7
+    permissions:
+      contents: read
+    with:
+      CLIENT: ${{ inputs.DEPENDENCY_TRACK_CLIENT }}
+      ENVIRONMENT: ${{ inputs.ENVIRONMENT }}
+      PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
+      PROJECT_REPOSITORY_REF: ${{ inputs.PROJECT_REPOSITORY == github.repository && github.sha || inputs.PROJECT_REPOSITORY_REF }}
+      PIMCORE_ROOT: ${{ inputs.PIMCORE_ROOT }}
+      IMAGES: ${{ needs.build-and-push-images.outputs.images }}
+      REGISTRY: ${{ needs.build-and-push-images.outputs.registry }}
+      SUBMODULES: ${{ inputs.SUBMODULES }}
+      GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+    secrets:
+      DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
+      REGISTRY_SECRET_USERNAME: ${{ secrets.SERVICE_PRINCIPAL_ID }}
+      REGISTRY_PASSWORD: ${{ secrets.SERVICE_PRINCIPAL_PASSWORD }}
+      GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+      GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
 
   workflow-failure-notification:
     name: Send workflow failure notification to Slack channel
