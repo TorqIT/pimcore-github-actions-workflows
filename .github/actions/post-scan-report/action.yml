@@ -118,10 +118,14 @@ runs:
           fi
           trivy_outcomes+=("$outcome")
           if [ "$outcome" = failure ]; then
-            trivy_statuses+=("❌ $counts")
+            status="❌ $counts"
           else
-            trivy_statuses+=("$(status_icon "$outcome")")
+            status="$(status_icon "$outcome")"
           fi
+          if [ -f "./trivy-results/trivy-${name}.json" ] && [ ! -f "./trivy-results/packagist-${name}.json" ]; then
+            status="$status ⚠️ Packagist not checked"
+          fi
+          trivy_statuses+=("$status")
         done
 
         failure_count=0
