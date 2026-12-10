@@ -176,23 +176,6 @@ runs:
             done <<< "$abandoned_rows"
           fi
 
-          unrated_rows=$(for name in "${trivy_names[@]}"; do
-            jq -c --arg app "${project}-${name}" '.[] | select(.severity == "UNKNOWN") | . + {app: $app}' "./trivy-results/packagist-${name}.json" 2>/dev/null || true
-          done | jq -rs 'group_by([.package, .installed, .id]) | .[] |
-            [.[0].package, .[0].installed, (.[0].fixed // "-"), "[\(.[0].aliases + [.[0].id] | first)](\(.[0].link))", (map(.app) | unique | join(", "))] | @tsv')
-          if [ -n "$unrated_rows" ]; then
-            echo ""
-            echo "> [!WARNING]"
-            echo "> **$(wc -l <<< "$unrated_rows") advisory(ies) have no severity.** These don't fail CI. Check whether they affect this project, then upgrade or add them to \`.trivyignore.yaml\`."
-            echo ""
-            echo "| Package | Fixed in | Advisory | Applications |"
-            echo "|---------|----------|----------|--------------|"
-            while IFS=$'\t' read -r pkg installed fixed advisory apps; do
-              if [ "$fixed" != "-" ]; then fixed="\`$fixed\`"; fi
-              echo "| \`$pkg@$installed\` | $fixed | $advisory | $apps |"
-            done <<< "$unrated_rows"
-          fi
-
           if [ "$failure_count" -gt 0 ]; then
             echo ""
             echo "---"

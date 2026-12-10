@@ -3,8 +3,9 @@ description: >-
   Lists the Packagist security advisories that affect an application's Composer packages but that GitHub hasn't
   reviewed into its global advisory database, Trivy's source of severities for Composer packages. Trivy either doesn't
   have these advisories or has them from FriendsOfPHP with no severity, which the scan's severity filter leaves out.
-  Where Packagist has no severity, the maintainer's own is read from their GitHub repository advisory. Advisories that
-  Trivy reported, and those the project's Trivy ignore file lists by Packagist (PKSA-…), CVE or GHSA ID, are left out.
+  Where Packagist has no severity, the maintainer's own is read from their GitHub repository advisory. Advisories with
+  no severity from either, advisories that Trivy reported, and those the project's Trivy ignore file lists by Packagist
+  (PKSA-…), CVE or GHSA ID, are left out.
 inputs:
   SBOM_PATH:
     required: true

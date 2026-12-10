@@ -39,6 +39,12 @@ foreach (array_chunk(array_keys($installed), PACKAGES_PER_REQUEST) as $names) {
     }
 }
 
+$unrated = array_filter($findings, fn (array $f): bool => $f['severity'] === 'UNKNOWN');
+$findings = array_values(array_diff_key($findings, $unrated));
+foreach ($unrated as $f) {
+    printf("Skipped %s %s: %s has no severity\n", $f['package'], $f['installed'], $f['id']);
+}
+
 usort($findings, fn (array $a, array $b): int => [$a['package'], $a['id']] <=> [$b['package'], $b['id']]);
 file_put_contents($outputPath, json_encode($findings, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
 
