@@ -41,7 +41,7 @@ runs:
       if: steps.composer.outputs.found == 'true'
       uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
       with:
-        php-version: "8.4"
+        php-version: latest
         tools: composer
         coverage: none
 
@@ -58,7 +58,7 @@ runs:
         set -euo pipefail
         mkdir -p "$RUNNER_TEMP/packagist-check"
         composer require --working-dir="$RUNNER_TEMP/packagist-check" --no-interaction --no-progress --quiet \
-          "composer/semver:^3.4" "symfony/yaml:^7.3"
+          "composer/semver:^3.4" "symfony/yaml:^7.3 || ^8.0"
         [ -n "$TRIVY_RESULTS_PATH" ] && [ -f "$TRIVY_RESULTS_PATH" ] || TRIVY_RESULTS_PATH=-
         [ -n "$TRIVYIGNORE_PATH" ] || TRIVYIGNORE_PATH=-
         php "$GITHUB_ACTION_PATH/check.php" "$SBOM_PATH" "$TRIVY_RESULTS_PATH" "$TRIVYIGNORE_PATH" "$OUTPUT_FILE"
