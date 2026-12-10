@@ -1,12 +1,12 @@
-name: "Scan image"
+name: "Scan SBOM"
 description: "Scans an application's SBOM with Trivy for fixable CRITICAL, HIGH and MEDIUM vulnerabilities, and checks Packagist for advisories on its Composer packages that Trivy can't rate (see the check-packagist-advisories action). Prints the results and uploads them as an artifact for the scan report. Fails on CRITICAL or HIGH, or MEDIUM in KEV or with EPSS > 10%"
 inputs:
   NAME:
     required: true
-    description: "Short image name used in result file and artifact names (e.g. php, supervisord)"
+    description: "The application's name, used in result file and artifact names (e.g. php, supervisord)"
   SBOM_PATH:
     required: true
-    description: "Path to the image's CycloneDX SBOM (see the generate-sbom action)"
+    description: "Path to the application's CycloneDX SBOM (see the merge-sboms action)"
   ARTIFACT_SUFFIX:
     required: true
     description: "Suffix appended to the results artifact name, typically the ref slug"
@@ -22,7 +22,7 @@ inputs:
 runs:
   using: "composite"
   steps:
-    - name: Run Trivy vulnerability scanner on image SBOM
+    - name: Run Trivy vulnerability scanner on the SBOM
       id: trivy-scan
       if: inputs.SKIP_SCAN != 'true'
       continue-on-error: true

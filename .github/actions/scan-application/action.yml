@@ -1,7 +1,7 @@
 name: "Scan application"
 description: >-
   Builds an application's SBOM from its image SBOM (from the build job's artifact) and its lockfile SBOMs (from the
-  lockfiles job's artifacts), then scans it (see the scan-image action). Expects the project to be checked out, for
+  lockfiles job's artifacts), then scans it (see the scan-sbom action). Expects the project to be checked out, for
   its Trivy ignore file.
 inputs:
   NAME:
@@ -70,7 +70,7 @@ runs:
         ARTIFACT_SUFFIX: ${{ inputs.ARTIFACT_SUFFIX }}
 
     - name: Scan ${{ inputs.NAME }} SBOM
-      uses: ./reusable-workflow/.github/actions/scan-image
+      uses: ./reusable-workflow/.github/actions/scan-sbom
       with:
         NAME: ${{ inputs.NAME }}
         SBOM_PATH: sbom-${{ inputs.NAME }}.cdx.json
