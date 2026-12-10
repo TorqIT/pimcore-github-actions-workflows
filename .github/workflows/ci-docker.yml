@@ -158,7 +158,7 @@ on:
         required: false
         type: string
         default: ""
-        description: "Path to the Trivy ignore file. Defaults to .trivyignore.yaml or .trivyignore at the repository root, if either exists"
+        description: "Path to the Trivy ignore file, which also applies to the Packagist advisory check (by Packagist, CVE or GHSA ID). Defaults to .trivyignore.yaml or .trivyignore at the repository root, if either exists"
       RUN_TIME_SECRETS_AS_ENV_VARS:
         type: boolean
         required: false

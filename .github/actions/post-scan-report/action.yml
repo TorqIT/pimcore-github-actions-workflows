@@ -107,11 +107,11 @@ runs:
         trivy_statuses=()
         for name in "${trivy_names[@]}"; do
           outcome=$(cat "./trivy-results/trivy-${name}-status.txt" 2>/dev/null || echo "unknown")
-          counts=$(jq -r '
-            [.[] | select(.blocking) | .severity] | group_by(.) |
+          counts=$(cat "./trivy-results/trivy-${name}-assessment.json" "./trivy-results/packagist-${name}-assessment.json" 2>/dev/null | jq -rs '
+            [.[][] | select(.blocking) | .severity] | group_by(.) |
             sort_by(.[0] | if . == "CRITICAL" then 0 elif . == "HIGH" then 1 else 2 end) |
             map("\(length) \(.[0])") | join(", ")
-          ' "./trivy-results/trivy-${name}-assessment.json" 2>/dev/null || true)
+          ' 2>/dev/null || true)
           # A failure with no findings that fail CI means Trivy itself errored
           if [ "$outcome" = failure ] && [ -z "$counts" ]; then
             outcome=error
@@ -154,8 +154,8 @@ runs:
           echo "|------|--------|"
           echo "| Semgrep SAST | $(status_icon "$semgrep_outcome") |"
           echo ""
-          echo "| Application | Trivy |"
-          echo "|-------------|-------|"
+          echo "| Application | Vulnerabilities |"
+          echo "|-------------|-----------------|"
           for i in "${!trivy_names[@]}"; do
             echo "| ${project}-${trivy_names[$i]} | ${trivy_statuses[$i]} |"
           done
@@ -174,6 +174,23 @@ runs:
               if [ "$replacement" = "-" ]; then replacement="_none suggested_"; else replacement="\`$replacement\`"; fi
               echo "| \`$pkg\` | $replacement | $apps |"
             done <<< "$abandoned_rows"
+          fi
+
+          unrated_rows=$(for name in "${trivy_names[@]}"; do
+            jq -c --arg app "${project}-${name}" '.[] | select(.severity == "UNKNOWN") | . + {app: $app}' "./trivy-results/packagist-${name}.json" 2>/dev/null || true
+          done | jq -rs 'group_by([.package, .installed, .id]) | .[] |
+            [.[0].package, .[0].installed, (.[0].fixed // "-"), "[\(.[0].aliases + [.[0].id] | first)](\(.[0].link))", (map(.app) | unique | join(", "))] | @tsv')
+          if [ -n "$unrated_rows" ]; then
+            echo ""
+            echo "> [!WARNING]"
+            echo "> **$(wc -l <<< "$unrated_rows") advisory(ies) have no severity.** These don't fail CI. Check whether they affect this project, then upgrade or add them to \`.trivyignore.yaml\`."
+            echo ""
+            echo "| Package | Fixed in | Advisory | Applications |"
+            echo "|---------|----------|----------|--------------|"
+            while IFS=$'\t' read -r pkg installed fixed advisory apps; do
+              if [ "$fixed" != "-" ]; then fixed="\`$fixed\`"; fi
+              echo "| \`$pkg@$installed\` | $fixed | $advisory | $apps |"
+            done <<< "$unrated_rows"
           fi
 
           if [ "$failure_count" -gt 0 ]; then
@@ -350,7 +367,37 @@ runs:
                       echo "_$((row_count - max_rows)) more package(s) — refer to the [action logs]($LOGS_URL) for the full output._"
                     fi
                     echo ""
-                  else
+                  fi
+
+                  packagist_json="./trivy-results/packagist-${name}.json"
+                  packagist_assessment=$(assessment_file "./trivy-results/packagist-${name}-assessment.json")
+                  if [ -z "$trivy_ignore_id" ]; then
+                    trivy_ignore_id=$(jq -r '[.[] | select(.blocking) | .id] | first // empty' "$packagist_assessment" 2>/dev/null || true)
+                  fi
+                  packagist_rows=$(jq -r --slurpfile assess "$packagist_assessment" "$RISK_JQ"'
+                    def major_line(v): (v // "" | ltrimstr("v") | [scan("[0-9]+")] | map(tonumber)) as $p |
+                      if $p[0] == 0 then $p[0:2] else $p[0:1] end;
+                    def sev_rank: {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}[.] // 4;
+                    map(risk([.id]) as $risk | select($risk.blocking) | . + {kev: $risk.kev, epss: $risk.epss}) |
+                    sort_by((.severity | sev_rank), .package) | .[] |
+                    [.package, .installed, .severity, (.fixed // "-"), "[\(.aliases + [.id] | first)](\(.link))", .kev, .epss,
+                     (if .fixed == null then "-"
+                      elif major_line(.fixed) == major_line(.installed) then "`composer update \(.package) -W`"
+                      else "`composer why-not \(.package) \(.fixed)`" end)] | @tsv
+                  ' "$packagist_json" 2>/dev/null || true)
+                  if [ -n "$packagist_rows" ]; then
+                    echo "**Packagist advisories not yet in GitHub's advisory database**"
+                    echo ""
+                    echo "| Package | Severity | Fixed in | Advisory | [KEV](https://www.cisa.gov/known-exploited-vulnerabilities) | [EPSS](https://www.first.org/epss/) | Fix with |"
+                    echo "|---------|----------|----------|----------|-----|------|----------|"
+                    while IFS=$'\t' read -r pkg installed severity fix_ver advisory kev epss fix_with; do
+                      if [ "$fix_ver" != "-" ]; then fix_ver="\`$fix_ver\`"; fi
+                      echo "| \`$pkg@$installed\` | $severity | $fix_ver | $advisory | $kev | $epss | $fix_with |"
+                    done <<< "$packagist_rows"
+                    echo ""
+                  fi
+
+                  if [ -z "$rows" ] && [ -z "$packagist_rows" ]; then
                     echo "Could not parse detailed results — refer to the [action logs]($LOGS_URL)."
                     echo ""
                   fi
