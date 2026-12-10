@@ -88,10 +88,6 @@ runs:
           def shown($severity; $risk): $severity != "MEDIUM" or $risk.blocking;
         '
 
-        assessment_file() {
-          if jq empty "$1" 2>/dev/null; then echo "$1"; else echo /dev/null; fi
-        }
-
         status_icon() {
           case "$1" in
             success) echo "✅ Passed" ;;
@@ -261,14 +257,19 @@ runs:
                   echo ""
                 else
                   trivy_json="./trivy-results/trivy-${name}.json"
-                  trivy_assessment=$(assessment_file "./trivy-results/trivy-${name}-assessment.json")
+                  packagist_json="./trivy-results/packagist-${name}.json"
+                  if ! jq empty "$packagist_json" 2>/dev/null; then packagist_json=/dev/null; fi
+                  assessments=$(mktemp)
+                  for f in "./trivy-results/trivy-${name}-assessment.json" "./trivy-results/packagist-${name}-assessment.json"; do
+                    jq -c 'select(type == "object")' "$f" 2>/dev/null || true
+                  done | jq -s 'add // {}' > "$assessments"
                   trivy_failed=true
                   if [ -z "$trivy_ignore_id" ]; then
-                    trivy_ignore_id=$(jq -r '[.[] | select(.blocking) | .id] | first // empty' "$trivy_assessment" 2>/dev/null || true)
+                    trivy_ignore_id=$(jq -r '[.[] | select(.blocking) | .id] | first // empty' "$assessments" 2>/dev/null || true)
                   fi
                   rows=""
                   if jq empty "$trivy_json" 2>/dev/null; then
-                    rows=$(jq -r --slurpfile assess "$trivy_assessment" --arg app "$name" "$RISK_JQ"'
+                    rows=$(jq -r --slurpfile assess "$assessments" --slurpfile packagist "$packagist_json" --arg app "$name" "$RISK_JQ"'
                     def norm(v):
                       (v // "" | ascii_downcase | ltrimstr("v")) as $s |
                       ($s | [scan("[0-9]+")] | map(tonumber)) as $parts |
@@ -284,7 +285,8 @@ runs:
                       (.FixedVersion // "" | split(",") | map(gsub("^ +| +$"; "")) | map(select(. != ""))) as $all |
                       ($all | map(select(vcmp(.; $installed) > 0)) | sort_by(norm(.)) | first) // ($all | first);
                     def advisory_link:
-                      if (.VulnerabilityID | startswith("CVE-")) then "[\(.VulnerabilityID)](https://nvd.nist.gov/vuln/detail/\(.VulnerabilityID))"
+                      if .Link then "[\(.DisplayID)](\(.Link))"
+                      elif (.VulnerabilityID | startswith("CVE-")) then "[\(.VulnerabilityID)](https://nvd.nist.gov/vuln/detail/\(.VulnerabilityID))"
                       elif (.VulnerabilityID | startswith("GHSA-")) then "[\(.VulnerabilityID)](https://github.com/advisories/\(.VulnerabilityID))"
                       elif .PrimaryURL then "[\(.VulnerabilityID)](\(.PrimaryURL))"
                       else .VulnerabilityID end;
@@ -315,7 +317,18 @@ runs:
                                       then (($result.Target | capture("\\((?<os>[^)]+)\\)$") | .os) // $result.Type)
                                       elif $result.Type == "node-pkg"
                                       then "/" + ((.PkgPath // "" | capture("^(?<dir>(.*?/)?node_modules)/") | .dir) // "node_modules")
-                                      else ($result.Target | sub("/package\\.json$"; "") | if test("/") then . else "./" + . end) end)}] |
+                                      else ($result.Target | sub("/package\\.json$"; "") | if test("/") then . else "./" + . end) end),
+                           Source: "Trivy"}] as $trivy |
+                    # The Packagist check reports no location, so its findings take that of the SBOM Composer target
+                    ([.Results[]? | select(.Type == "composer" or .Type == "composer-vendor")] | first // {Type: "composer", Target: "composer.lock"}) as $composer |
+                    [($packagist[0] // [])[] | select(risk([.id]).blocking) |
+                      {VulnerabilityID: .id, DisplayID: (.aliases + [.id] | first), Link: .link, PkgName: .package,
+                       InstalledVersion: .installed, Severity: .severity, FixedVersion: .fixed,
+                       Class: "lang-pkgs", Type: $composer.Type,
+                       Folder: ($composer.Target | if test("/") then sub("/[^/]*$"; "") else "." end),
+                       Location: ($composer.Target | if test("/") then . else "./" + . end),
+                       Source: (if .repository then "[\(.repository)](https://github.com/\(.repository)/security/advisories)" else "Packagist" end)}] as $packagist_vulns |
+                    $trivy + $packagist_vulns |
                     group_by([.PkgName, .InstalledVersion, .Location]) |
                     map(
                       (map(.VulnerabilityID) | unique) as $ids |
@@ -336,7 +349,8 @@ runs:
                         # A single upgrade has to clear every advisory, hence the highest per-advisory fix.
                         fix: ([$vulns[] | min_fix] | map(select(. != null)) | sort_by(norm(.)) | last // "-"),
                         advisories: (($vulns[0:3] | map(advisory_link) | join(", ")) +
-                                     (if ($ids | length) > 3 then " _+\(($ids | length) - 3) more_" else "" end))
+                                     (if ($ids | length) > 3 then " _+\(($ids | length) - 3) more_" else "" end)),
+                        source: (map(.Source) | unique | join(", "))
                       } |
                       .fix_with = fix_with
                     ) |
@@ -346,7 +360,7 @@ runs:
                     map(sort_by((.severity | sev_rank), .pkg)) |
                     flatten |
                     .[] |
-                    [.pkg, .severity, .installed, .fix, .advisories, .kev, .epss, .location, .fix_with] |
+                    [.pkg, .severity, .installed, .fix, .advisories, .kev, .epss, .source, .location, .fix_with] |
                     @tsv
                     ' "$trivy_json" 2>/dev/null || echo "")
                   fi
@@ -354,57 +368,28 @@ runs:
                     max_rows=50
                     row_count=$(wc -l <<< "$rows")
                     current_location=""
-                    while IFS=$'\t' read -r pkg severity installed fix_ver advisories kev epss location fix_with; do
+                    while IFS=$'\t' read -r pkg severity installed fix_ver advisories kev epss source location fix_with; do
                       if [ "$location" != "$current_location" ]; then
                         if [ -n "$current_location" ]; then echo ""; fi
                         current_location="$location"
                         echo "**\`$location\`**"
                         echo ""
-                        echo "| Package | Severity | Fixed in | Advisory | [KEV](https://www.cisa.gov/known-exploited-vulnerabilities) | [EPSS](https://www.first.org/epss/) | Fix with |"
-                        echo "|---------|----------|----------|----------|-----|------|----------|"
+                        echo "| Package | Severity | Fixed in | Advisory | [KEV](https://www.cisa.gov/known-exploited-vulnerabilities) | [EPSS](https://www.first.org/epss/) | Source | Fix with |"
+                        echo "|---------|----------|----------|----------|-----|------|--------|----------|"
                       fi
                       if [ "$fix_ver" != "-" ]; then fix_ver="\`$fix_ver\`"; fi
-                      echo "| \`$pkg@$installed\` | $severity | $fix_ver | $advisories | $kev | $epss | $fix_with |"
+                      echo "| \`$pkg@$installed\` | $severity | $fix_ver | $advisories | $kev | $epss | $source | $fix_with |"
                     done <<< "$(head -n "$max_rows" <<< "$rows")"
                     if [ "$row_count" -gt "$max_rows" ]; then
                       echo ""
                       echo "_$((row_count - max_rows)) more package(s) — refer to the [action logs]($LOGS_URL) for the full output._"
                     fi
                     echo ""
-                  fi
-
-                  packagist_json="./trivy-results/packagist-${name}.json"
-                  packagist_assessment=$(assessment_file "./trivy-results/packagist-${name}-assessment.json")
-                  if [ -z "$trivy_ignore_id" ]; then
-                    trivy_ignore_id=$(jq -r '[.[] | select(.blocking) | .id] | first // empty' "$packagist_assessment" 2>/dev/null || true)
-                  fi
-                  packagist_rows=$(jq -r --slurpfile assess "$packagist_assessment" "$RISK_JQ"'
-                    def major_line(v): (v // "" | ltrimstr("v") | [scan("[0-9]+")] | map(tonumber)) as $p |
-                      if $p[0] == 0 then $p[0:2] else $p[0:1] end;
-                    def sev_rank: {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}[.] // 4;
-                    map(risk([.id]) as $risk | select($risk.blocking) | . + {kev: $risk.kev, epss: $risk.epss}) |
-                    sort_by((.severity | sev_rank), .package) | .[] |
-                    [.package, .installed, .severity, (.fixed // "-"), "[\(.aliases + [.id] | first)](\(.link))", .kev, .epss,
-                     (if .fixed == null then "-"
-                      elif major_line(.fixed) == major_line(.installed) then "`composer update \(.package) -W`"
-                      else "`composer why-not \(.package) \(.fixed)`" end)] | @tsv
-                  ' "$packagist_json" 2>/dev/null || true)
-                  if [ -n "$packagist_rows" ]; then
-                    echo "**Packagist advisories not yet in GitHub's advisory database**"
-                    echo ""
-                    echo "| Package | Severity | Fixed in | Advisory | [KEV](https://www.cisa.gov/known-exploited-vulnerabilities) | [EPSS](https://www.first.org/epss/) | Fix with |"
-                    echo "|---------|----------|----------|----------|-----|------|----------|"
-                    while IFS=$'\t' read -r pkg installed severity fix_ver advisory kev epss fix_with; do
-                      if [ "$fix_ver" != "-" ]; then fix_ver="\`$fix_ver\`"; fi
-                      echo "| \`$pkg@$installed\` | $severity | $fix_ver | $advisory | $kev | $epss | $fix_with |"
-                    done <<< "$packagist_rows"
-                    echo ""
-                  fi
-
-                  if [ -z "$rows" ] && [ -z "$packagist_rows" ]; then
+                  else
                     echo "Could not parse detailed results — refer to the [action logs]($LOGS_URL)."
                     echo ""
                   fi
+                  rm -f "$assessments"
                 fi
                 echo "</details>"
                 echo ""

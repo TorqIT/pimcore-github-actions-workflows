@@ -3,7 +3,7 @@ description: >-
   Lists the Packagist security advisories that affect an application's Composer packages but that GitHub hasn't
   reviewed into its global advisory database, Trivy's source of severities for Composer packages. Trivy either doesn't
   have these advisories or has them from FriendsOfPHP with no severity, which the scan's severity filter leaves out.
-  Packagist has the maintainer's own severity for those published as GitHub repository advisories. Advisories that
+  Where Packagist has no severity, the maintainer's own is read from their GitHub repository advisory. Advisories that
   Trivy reported, and those the project's Trivy ignore file lists by Packagist (PKSA-…), CVE or GHSA ID, are left out.
 inputs:
   SBOM_PATH:
@@ -19,7 +19,11 @@ inputs:
     description: "Path to the project's Trivy ignore file, if it has one"
   OUTPUT_FILE:
     required: true
-    description: "Where to write the findings: a JSON array of {id, aliases, cve, package, installed, severity, fixed, title, link, source}"
+    description: "Where to write the findings: a JSON array of {id, aliases, cve, package, installed, severity, fixed, title, link, repository}"
+  GITHUB_TOKEN:
+    required: false
+    default: ${{ github.token }}
+    description: "Token for reading maintainers' repository advisories from GitHub's API"
 
 runs:
   using: "composite"
@@ -54,6 +58,7 @@ runs:
         TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
         OUTPUT_FILE: ${{ inputs.OUTPUT_FILE }}
         COMPOSER_VENDOR_DIR: ${{ runner.temp }}/packagist-check/vendor
+        GITHUB_TOKEN: ${{ inputs.GITHUB_TOKEN }}
       run: |
         set -euo pipefail
         mkdir -p "$RUNNER_TEMP/packagist-check"

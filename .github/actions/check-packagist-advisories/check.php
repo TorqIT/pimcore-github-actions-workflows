@@ -16,6 +16,8 @@ use Symfony\Component\Yaml\Yaml;
 
 const PACKAGIST_API = 'https://packagist.org/api/security-advisories/';
 const PACKAGES_PER_REQUEST = 100;
+const GITHUB_API = 'https://api.github.com';
+const GITHUB_ADVISORY_LINK = '#^https://github\.com/([^/]+/[^/]+)/security/advisories/(GHSA(?:-[a-z0-9]{4}){3})#i';
 
 [, $sbomPath, $trivyPath, $ignorePath, $outputPath] = $argv;
 
@@ -30,7 +32,7 @@ foreach (array_chunk(array_keys($installed), PACKAGES_PER_REQUEST) as $names) {
             foreach ($installed[$name] as $version) {
                 $finding = assess($advisory, $name, $version, $reportedByTrivy, $ignores);
                 if ($finding !== null) {
-                    $findings[] = $finding;
+                    $findings[] = withMaintainerSeverity($finding);
                 }
             }
         }
@@ -110,16 +112,8 @@ function fetchAdvisories(array $names): array
         'content' => implode('&', array_map(fn (string $name): string => 'packages[]=' . rawurlencode($name), $names)),
         'timeout' => 30,
     ];
-    $proxy = parse_url(getenv('HTTPS_PROXY') ?: getenv('https_proxy') ?: '');
-    if (isset($proxy['host'], $proxy['port'])) {
-        $options['proxy'] = "tcp://{$proxy['host']}:{$proxy['port']}";
-        if (isset($proxy['user'])) {
-            $credentials = rawurldecode($proxy['user']) . ':' . rawurldecode($proxy['pass'] ?? '');
-            $options['header'] .= "\r\nProxy-Authorization: Basic " . base64_encode($credentials);
-        }
-    }
     for ($attempt = 1; ; $attempt++) {
-        $response = @file_get_contents(PACKAGIST_API, context: stream_context_create(['http' => $options]));
+        $response = @file_get_contents(PACKAGIST_API, context: httpContext($options));
         if ($response !== false) {
             return json_decode($response, true, flags: JSON_THROW_ON_ERROR)['advisories'] ?: [];
         }
@@ -132,9 +126,8 @@ function fetchAdvisories(array $names): array
 
 function assess(array $advisory, string $name, string $version, array $reportedByTrivy, array $ignores): ?array
 {
-    $sourceNames = array_column($advisory['sources'], 'name');
     // GitHub's global database has the advisory, so Trivy applies GitHub's reviewed version range to it
-    if (in_array('GitHub', $sourceNames, true)) {
+    if (in_array('GitHub', array_column($advisory['sources'], 'name'), true)) {
         return null;
     }
 
@@ -160,6 +153,8 @@ function assess(array $advisory, string $name, string $version, array $reportedB
         }
     }
 
+    $link = $advisory['link'] ?: "https://packagist.org/security-advisories/{$advisory['advisoryId']}";
+
     return [
         'id' => $advisory['advisoryId'],
         'aliases' => array_values(array_diff($ids, [$advisory['advisoryId']])),
@@ -169,9 +164,59 @@ function assess(array $advisory, string $name, string $version, array $reportedB
         'severity' => strtoupper($advisory['severity'] ?? 'UNKNOWN'),
         'fixed' => preg_match('/(?<![<>=])<\s*([^\s,<>=|]+)/', $clause, $m) ? $m[1] : null,
         'title' => $advisory['title'],
-        'link' => $advisory['link'] ?: "https://packagist.org/security-advisories/{$advisory['advisoryId']}",
-        'source' => in_array('GitHubRepository', $sourceNames, true) ? 'maintainer' : 'FriendsOfPHP',
+        'link' => $link,
+        'repository' => preg_match(GITHUB_ADVISORY_LINK, $link, $m) ? $m[1] : null,
     ];
+}
+
+/**
+ * Packagist has no severity for the advisories it imported from FriendsOfPHP, but most of those are copies of an
+ * advisory the maintainer published on their GitHub repository, which has the maintainer's severity.
+ */
+function withMaintainerSeverity(array $finding): array
+{
+    static $severities = [];
+
+    if ($finding['severity'] !== 'UNKNOWN' || !preg_match(GITHUB_ADVISORY_LINK, $finding['link'], $m)) {
+        return $finding;
+    }
+    [, $repository, $ghsa] = $m;
+
+    $key = strtolower("$repository/$ghsa");
+    if (!array_key_exists($key, $severities)) {
+        $headers = "Accept: application/vnd.github+json\r\nUser-Agent: pimcore-github-actions-workflows";
+        if ($token = getenv('GITHUB_TOKEN')) {
+            $headers .= "\r\nAuthorization: Bearer $token";
+        }
+        $response = @file_get_contents(
+            GITHUB_API . "/repos/$repository/security-advisories/$ghsa",
+            context: httpContext(['method' => 'GET', 'header' => $headers, 'timeout' => 30]),
+        );
+        if ($response === false) {
+            echo "::notice::Couldn't read the severity of $ghsa from $repository\n";
+        }
+        $severities[$key] = $response === false ? null : (json_decode($response, true)['severity'] ?? null);
+    }
+    if (in_array($severities[$key], ['critical', 'high', 'medium', 'low'], true)) {
+        $finding['severity'] = strtoupper($severities[$key]);
+    }
+
+    return $finding;
+}
+
+/** @return resource */
+function httpContext(array $options)
+{
+    $proxy = parse_url(getenv('HTTPS_PROXY') ?: getenv('https_proxy') ?: '');
+    if (isset($proxy['host'], $proxy['port'])) {
+        $options['proxy'] = "tcp://{$proxy['host']}:{$proxy['port']}";
+        if (isset($proxy['user'])) {
+            $credentials = rawurldecode($proxy['user']) . ':' . rawurldecode($proxy['pass'] ?? '');
+            $options['header'] .= "\r\nProxy-Authorization: Basic " . base64_encode($credentials);
+        }
+    }
+
+    return stream_context_create(['http' => $options]);
 }
 
 /** The part of an advisory's version constraint that the installed version falls in, if any */
