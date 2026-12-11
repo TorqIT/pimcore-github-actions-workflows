@@ -77,7 +77,8 @@ runs:
         mkdir -p agent-bundle-fetch
         composer init --working-dir=agent-bundle-fetch --no-interaction --stability=beta
         composer config --working-dir=agent-bundle-fetch repositories.${{ steps.agent-bundle-repository.outputs.key }} composer ${{ steps.agent-bundle-repository.outputs.url }}
-        composer require --working-dir=agent-bundle-fetch --no-interaction --no-progress --no-scripts --ignore-platform-reqs \
+        # Only the bundle's agent-server folder is used, so Composer's advisory blocking mustn't stop the resolve
+        COMPOSER_NO_BLOCKING=1 composer require --working-dir=agent-bundle-fetch --no-interaction --no-progress --no-scripts --ignore-platform-reqs \
           "pimcore/pimcore-agent-bundle:${{ steps.agent-bundle-version.outputs.version }}"
 
     - name: Patch agent-server Dockerfile, if provided
