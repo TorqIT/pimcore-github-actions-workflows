@@ -77,3 +77,12 @@ runs:
         ARTIFACT_SUFFIX: ${{ inputs.ARTIFACT_SUFFIX }}
         SKIP_SCAN: ${{ steps.image.outcome == 'failure' || steps.merge.outcome != 'success' }}
         TRIVYIGNORE_PATH: ${{ steps.trivyignore.outputs.path }}
+
+    - name: Fail if the ${{ inputs.NAME }} SBOM couldn't be built
+      if: steps.image.outcome == 'failure' || steps.merge.outcome == 'failure'
+      shell: bash
+      env:
+        NAME: ${{ inputs.NAME }}
+      run: |
+        echo "::error::$NAME wasn't scanned because its SBOM couldn't be built"
+        exit 1

@@ -31,7 +31,6 @@ runs:
       env:
         APP: ${{ inputs.APP }}
         LOCKFILES: ${{ inputs.LOCKFILES }}
-        SUFFIX: ${{ inputs.ARTIFACT_SUFFIX }}
       run: |
         set -euo pipefail
         mine=$(jq -c --arg app "$APP" 'map(select(.app == $app))' <<< "$LOCKFILES")
@@ -39,7 +38,7 @@ runs:
         echo "paths=$(jq -r 'map(.path) | join(",")' <<< "$mine")" >> "$GITHUB_OUTPUT"
         {
           echo "sboms<<EOF"
-          jq -r --arg suffix "$SUFFIX" '.[] | "lockfile-sboms/sbom-lockfile-\(.id)-\($suffix)/sbom-lockfile-\(.id).cdx.json"' <<< "$mine"
+          jq -r '.[] | "lockfile-sboms/sbom-lockfile-\(.id).cdx.json"' <<< "$mine"
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
 
@@ -49,6 +48,7 @@ runs:
       with:
         pattern: sbom-lockfile-*-${{ inputs.ARTIFACT_SUFFIX }}
         path: lockfile-sboms
+        merge-multiple: true
 
     - name: Merge lockfile SBOMs
       if: steps.select.outputs.count != '0'
