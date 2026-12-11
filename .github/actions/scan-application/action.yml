@@ -1,0 +1,88 @@
+name: "Scan application"
+description: >-
+  Builds an application's SBOM from its image SBOM (from the build job's artifact) and its lockfile SBOMs (from the
+  lockfiles job's artifacts), then scans it (see the scan-sbom action). Expects the project to be checked out, for
+  its Trivy ignore file.
+inputs:
+  NAME:
+    required: true
+    description: "The application's name"
+  IMAGE:
+    required: false
+    default: ""
+    description: "Ref of the application's image, or empty when it has none"
+  LOCKFILES:
+    required: true
+    description: "JSON array of {path, id, app} lockfiles (see the list-applications action)"
+  ARTIFACT_SUFFIX:
+    required: true
+    description: "Suffix of the SBOM artifacts' names, and appended to the results artifact's name"
+  TRIVYIGNORE_PATH:
+    required: false
+    default: ""
+    description: "Path to the Trivy ignore file. Defaults to .trivyignore.yaml or .trivyignore at the repository root, if either exists"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Find the Trivy ignore file
+      id: trivyignore
+      shell: bash
+      env:
+        TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
+      run: |
+        if [ -n "$TRIVYIGNORE_PATH" ]; then
+          if [ ! -f "$TRIVYIGNORE_PATH" ]; then
+            echo "::error::TRIVYIGNORE_PATH is $TRIVYIGNORE_PATH, but the project has no such file"
+            exit 1
+          fi
+          path="$TRIVYIGNORE_PATH"
+        elif [ -f .trivyignore.yaml ]; then
+          path=./.trivyignore.yaml
+          if [ -f .trivyignore ]; then
+            echo "::warning::Trivy reads .trivyignore.yaml, so the entries in .trivyignore are not applied. Move them into .trivyignore.yaml"
+          fi
+        elif [ -f .trivyignore ]; then
+          path=./.trivyignore
+        else
+          path=""
+        fi
+        echo "Trivy ignore file: ${path:-none}"
+        echo "path=$path" >> "$GITHUB_OUTPUT"
+
+    - name: Download ${{ inputs.NAME }} image SBOM
+      id: image
+      if: inputs.IMAGE != ''
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: sbom-${{ inputs.NAME }}-${{ inputs.ARTIFACT_SUFFIX }}
+
+    - name: Merge ${{ inputs.NAME }} lockfile SBOMs
+      id: merge
+      if: steps.image.outcome != 'failure'
+      continue-on-error: true
+      uses: ./reusable-workflow/.github/actions/merge-sboms
+      with:
+        SBOM_PATH: sbom-${{ inputs.NAME }}.cdx.json
+        APP: ${{ inputs.NAME }}
+        LOCKFILES: ${{ inputs.LOCKFILES }}
+        ARTIFACT_SUFFIX: ${{ inputs.ARTIFACT_SUFFIX }}
+
+    - name: Scan ${{ inputs.NAME }} SBOM
+      uses: ./reusable-workflow/.github/actions/scan-sbom
+      with:
+        NAME: ${{ inputs.NAME }}
+        SBOM_PATH: sbom-${{ inputs.NAME }}.cdx.json
+        ARTIFACT_SUFFIX: ${{ inputs.ARTIFACT_SUFFIX }}
+        SKIP_SCAN: ${{ steps.image.outcome == 'failure' || steps.merge.outcome != 'success' }}
+        TRIVYIGNORE_PATH: ${{ steps.trivyignore.outputs.path }}
+
+    - name: Fail if the ${{ inputs.NAME }} SBOM couldn't be built
+      if: steps.image.outcome == 'failure' || steps.merge.outcome == 'failure'
+      shell: bash
+      env:
+        NAME: ${{ inputs.NAME }}
+      run: |
+        echo "::error::$NAME wasn't scanned because its SBOM couldn't be built"
+        exit 1

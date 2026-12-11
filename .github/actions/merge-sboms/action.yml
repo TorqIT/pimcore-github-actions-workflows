@@ -1,0 +1,96 @@
+name: "Merge lockfile SBOMs"
+description: >-
+  Merges the SBOMs of an application's lockfiles (from the lockfiles job's artifacts) into one SBOM, so one
+  Dependency-Track project holds everything that application runs. They're merged into the application's image SBOM
+  when it has one, otherwise into a new SBOM named after the application. Each lockfile is attached to the root under
+  its own path, and packages that appear in more than one SBOM are kept once.
+inputs:
+  SBOM_PATH:
+    required: true
+    description: "The SBOM to merge into, replaced by the merged SBOM. Created when it doesn't exist"
+  APP:
+    required: true
+    description: "Application whose lockfiles to merge"
+  LOCKFILES:
+    required: true
+    description: "JSON array of {path, id, app} lockfiles (see the list-applications action)"
+  ARTIFACT_SUFFIX:
+    required: true
+    description: "Suffix of the lockfile SBOM artifacts' names"
+outputs:
+  LOCKFILE_PATHS:
+    description: "Comma-separated paths of the lockfiles merged in"
+    value: ${{ steps.select.outputs.paths }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: List the application's lockfile SBOMs
+      id: select
+      shell: bash
+      env:
+        APP: ${{ inputs.APP }}
+        LOCKFILES: ${{ inputs.LOCKFILES }}
+      run: |
+        set -euo pipefail
+        mine=$(jq -c --arg app "$APP" 'map(select(.app == $app))' <<< "$LOCKFILES")
+        echo "count=$(jq length <<< "$mine")" >> "$GITHUB_OUTPUT"
+        echo "paths=$(jq -r 'map(.path) | join(",")' <<< "$mine")" >> "$GITHUB_OUTPUT"
+        {
+          echo "sboms<<EOF"
+          jq -r '.[] | "lockfile-sboms/sbom-lockfile-\(.id).cdx.json"' <<< "$mine"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Download lockfile SBOMs
+      if: steps.select.outputs.count != '0'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: sbom-lockfile-*-${{ inputs.ARTIFACT_SUFFIX }}
+        path: lockfile-sboms
+        merge-multiple: true
+
+    - name: Merge lockfile SBOMs
+      if: steps.select.outputs.count != '0'
+      shell: bash
+      env:
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+        APP: ${{ inputs.APP }}
+        SBOMS: ${{ steps.select.outputs.sboms }}
+      run: |
+        set -euo pipefail
+        mapfile -t sboms < <(grep -v '^[[:space:]]*$' <<< "$SBOMS")
+
+        if [ ! -f "$SBOM_PATH" ]; then
+          jq --arg name "$APP" --arg serial "urn:uuid:$(cat /proc/sys/kernel/random/uuid)" \
+            --arg root "$(cat /proc/sys/kernel/random/uuid)" '{
+              "$schema": ."$schema", bomFormat, specVersion, serialNumber: $serial, version: 1,
+              metadata: {timestamp: (now | todate), tools: .metadata.tools, component: {"bom-ref": $root, type: "application", name: $name}},
+              components: [],
+              dependencies: [{ref: $root, dependsOn: []}]
+            }' "${sboms[0]}" > "$SBOM_PATH"
+        fi
+
+        # Trivy names each lockfile's component just "package-lock.json"; the SBOM's root carries the full path
+        jq -s '
+          def ref: .["bom-ref"];
+          . as $all | $all[0].metadata.component | ref as $root |
+          [
+            $all[1:][] | . as $sbom | ($sbom.metadata.component | ref) as $lockfileRoot |
+            ([$sbom.dependencies[]? | select(.ref == $lockfileRoot) | .dependsOn[]?]) as $lockfiles |
+            {
+              lockfiles: $lockfiles,
+              components: [$sbom.components[]? | if (ref | IN($lockfiles[])) then .name = $sbom.metadata.component.name else . end],
+              dependencies: [$sbom.dependencies[]? | select(.ref != $lockfileRoot)]
+            }
+          ] as $parts |
+          $all[0] |
+          .components = ([.components[]?, $parts[].components[]] | unique_by(ref)) |
+          .dependencies = (
+            [.dependencies[]?, $parts[].dependencies[], {ref: $root, dependsOn: [$parts[].lockfiles[]]}] |
+            group_by(.ref) | map({ref: .[0].ref, dependsOn: ([.[].dependsOn[]?] | unique)})
+          )
+        ' "$SBOM_PATH" "${sboms[@]}" > "$SBOM_PATH.merged"
+        mv "$SBOM_PATH.merged" "$SBOM_PATH"
+
+        echo "Merged ${#sboms[@]} lockfile SBOM(s) into $SBOM_PATH, which now lists $(jq '.components | length' "$SBOM_PATH") components"

@@ -1,0 +1,67 @@
+name: "Generate SBOM"
+description: "Generates a CycloneDX SBOM with Trivy of a built image or of a lockfile (composer.lock, package-lock.json, etc.), and uploads it as an artifact"
+inputs:
+  NAME:
+    required: true
+    description: "Short name used in the SBOM file and artifact names (e.g. php, supervisord)"
+  SCAN_TYPE:
+    required: true
+    description: "'image' to generate the SBOM from a built image, or 'fs' to generate it from a lockfile"
+  SCAN_REF:
+    required: true
+    description: "The image reference (for 'image') or lockfile path (for 'fs') to generate the SBOM from"
+  IMAGE_LAYOUT:
+    required: false
+    default: ""
+    description: "(Optional) Directory holding the image as an OCI layout, read instead of fetching SCAN_REF from Docker or a registry"
+  ARTIFACT_SUFFIX:
+    required: true
+    description: "Suffix appended to the artifact name, typically the ref slug"
+outputs:
+  SBOM_PATH:
+    description: "Path to the generated SBOM"
+    value: sbom-${{ inputs.NAME }}.cdx.json
+
+runs:
+  using: "composite"
+  steps:
+    # Trivy copies an image out of Docker into a temporary file before reading it, which can fill the runner's disk
+    - name: Free disk space before Trivy if needed
+      if: inputs.SCAN_TYPE == 'image' && inputs.IMAGE_LAYOUT == ''
+      shell: bash
+      run: |
+        FREE_GB=$(df / --output=avail -BG | tail -1 | tr -d 'G')
+        if [ "$FREE_GB" -lt 10 ]; then
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo swapoff -a && sudo rm -f /swapfile
+        fi
+
+    - name: Install Trivy
+      uses: aquasecurity/setup-trivy@3fb12ec12f41e471780db15c232d5dd185dcb514 # v0.2.6
+      with:
+        version: "v0.76.2"
+        cache: true
+
+    - name: Generate SBOM
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        skip-setup-trivy: true
+        scan-type: ${{ inputs.SCAN_TYPE }}
+        scan-ref: ${{ inputs.SCAN_REF }}
+        input: ${{ inputs.IMAGE_LAYOUT }}
+        format: "cyclonedx"
+        output: "sbom-${{ inputs.NAME }}.cdx.json"
+        # Generating an SBOM doesn't need the vulnerability DB. Left on, the cache would also make SBOM jobs, which
+        # finish first, save each day's cache without the DB, so every scan job would download it again.
+        cache: false
+        # Composer packages ship package.json files for their prebuilt assets with placeholder versions (often 0.0.1);
+        # they're already covered by the Composer package version, and the project's npm packages by its lockfile SBOMs.
+        # Our images hold no Java libraries, and a jar makes Trivy download its ~1 GB Java DB to identify it.
+        skip-files: ${{ inputs.SCAN_TYPE == 'image' && '**/vendor/**/package.json,**/bundles/**/package.json,**/*.jar' || '' }}
+        timeout: "15m"
+
+    - name: Upload SBOM artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: sbom-${{ inputs.NAME }}-${{ inputs.ARTIFACT_SUFFIX }}
+        path: sbom-${{ inputs.NAME }}.cdx.json

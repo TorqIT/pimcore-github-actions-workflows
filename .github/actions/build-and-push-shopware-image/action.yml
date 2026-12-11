@@ -39,6 +39,10 @@ inputs:
     required: false
     description: "Whether to load the built image into the local Docker cache"
     default: "false"
+  OUTPUT:
+    required: false
+    default: ""
+    description: "(Optional) Where else to export the built image, as a buildx --output value (e.g. type=oci,tar=false,dest=<dir>)"
 
 runs:
   using: "composite"
@@ -79,6 +83,11 @@ runs:
         echo "EOF" >> $GITHUB_OUTPUT
       shell: bash
 
+    # Exposes environment variables required for shell-based Docker builds to use GHA cache
+    - name: Expose GitHub runtime for the gha build cache
+      if: contains(inputs.CACHE_FROM, 'type=gha') || contains(inputs.CACHE_TO, 'type=gha')
+      uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+
     - name: Build and push image
       shell: bash
       run: |
@@ -93,6 +102,7 @@ runs:
         while IFS= read -r line; do [ -n "$line" ] && ARGS+=(--secret "$line"); done <<< '${{ steps.build-secrets.outputs.secrets }}'
         [ '${{ inputs.PUSH }}' = "true" ] && ARGS+=(--push)
         [ '${{ inputs.LOAD }}' = "true" ] && ARGS+=(--load)
+        [ -n '${{ inputs.OUTPUT }}' ] && ARGS+=(--output '${{ inputs.OUTPUT }}')
         ARGS+=(".")
 
         # Failures matching these patterns look like transient network/API errors, 

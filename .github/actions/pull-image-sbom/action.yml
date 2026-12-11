@@ -1,0 +1,70 @@
+name: "Pull image SBOM"
+description: >-
+  Generates the SBOM of an image from its registry, by digest, so the SBOM and the digest describe the same image even
+  if its tag moves. Skips, with a warning, an image that no registry has (e.g. one built on the server)
+inputs:
+  NAME:
+    required: true
+    description: "Application name, used in the SBOM file and artifact names"
+  REF:
+    required: true
+    description: "Image reference, by tag or digest"
+  ARTIFACT_SUFFIX:
+    required: true
+    description: "Suffix appended to the artifact name"
+  REGISTRY:
+    required: false
+    default: "ghcr.io"
+    description: "Registry to log in to when REF starts with it and REGISTRY_PASSWORD is set"
+  REGISTRY_USERNAME:
+    required: false
+    default: ""
+    description: "Username for REGISTRY; defaults to the actor, for ghcr.io"
+  REGISTRY_PASSWORD:
+    required: false
+    default: ""
+    description: "Password for REGISTRY"
+outputs:
+  DIGEST:
+    description: "The image's digest; empty when it was skipped"
+    value: ${{ steps.digest.outputs.digest }}
+  SBOM_PATH:
+    description: "Path to the generated SBOM"
+    value: sbom-${{ inputs.NAME }}.cdx.json
+
+runs:
+  using: "composite"
+  steps:
+    - name: Log in to ${{ inputs.REGISTRY }}
+      if: startsWith(inputs.REF, inputs.REGISTRY) && inputs.REGISTRY_PASSWORD != ''
+      uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      with:
+        registry: ${{ inputs.REGISTRY }}
+        username: ${{ inputs.REGISTRY_USERNAME || github.actor }}
+        password: ${{ inputs.REGISTRY_PASSWORD }}
+
+    - name: Resolve image digest
+      id: digest
+      shell: bash
+      env:
+        REF: ${{ inputs.REF }}
+      run: |
+        if ! manifest=$(docker buildx imagetools inspect "$REF" --format '{{json .Manifest}}'); then
+          echo "::warning::Skipping ${REF}: no registry has it (an image built on the server can't be SBOMed here)"
+          exit 0
+        fi
+        digest=$(jq -r .digest <<< "$manifest")
+        repo=${REF%%@*}
+        if [[ ${repo##*/} == *:* ]]; then repo=${repo%:*}; fi
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        echo "ref=$repo@$digest" >> "$GITHUB_OUTPUT"
+        echo "$REF -> $repo@$digest"
+
+    - name: Generate image SBOM
+      if: steps.digest.outputs.ref
+      uses: ./reusable-workflow/.github/actions/generate-sbom
+      with:
+        NAME: ${{ inputs.NAME }}
+        SCAN_TYPE: image
+        SCAN_REF: ${{ steps.digest.outputs.ref }}
+        ARTIFACT_SUFFIX: ${{ inputs.ARTIFACT_SUFFIX }}

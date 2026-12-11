@@ -1,0 +1,260 @@
+# Generates an SBOM for each application a project runs (see the list-applications action) and uploads it to
+# Dependency-Track, one project per application.
+#
+# Caller (after a deploy, with the refs of the images it deployed; leave IMAGES out on Upsun):
+#   jobs:
+#     sbom:
+#       uses: TorqIT/shopware-github-actions-workflows/.github/workflows/workflow-dependency-track.yml@v8
+#       permissions:
+#         contents: read
+#         packages: read        # if pulling images from ghcr
+#       with:
+#         CLIENT: Acme
+#         ENVIRONMENT: production
+#         IMAGES: '[{"name": "php", "ref": "ghcr.io/acme/php:123"}, {"name": "supervisord", "ref": "ghcr.io/acme/supervisord:123"}]'
+#       secrets:
+#         DT_API_KEY: ${{ secrets.DEPENDENCY_TRACK_API_KEY }}
+
+name: SBOM to Dependency-Track
+
+on:
+  workflow_call:
+    inputs:
+      CLIENT:
+        required: true
+        type: string
+        description: "Client name; top level of the DT hierarchy (e.g. Acme)"
+      ENVIRONMENT:
+        required: true
+        type: string
+        description: "Deployed environment (e.g. production): the version of each Dependency-Track project, so each deploy replaces that environment's inventory"
+      PROJECT_REPOSITORY:
+        required: false
+        type: string
+        default: ${{ github.repository }}
+      PROJECT_REPOSITORY_REF:
+        required: false
+        type: string
+        default: ${{ github.sha }}
+        description: "Ref to check out; the commit it resolves to is recorded on each Dependency-Track project"
+      SHOPWARE_ROOT:
+        required: false
+        type: string
+        default: "."
+        description: "Directory holding composer.lock; npm lockfiles are found anywhere under it"
+      IMAGES:
+        required: false
+        type: string
+        default: "[]"
+        description: >-
+          JSON array of the {name, ref} images we build and deployed, for Dockerized projects: init, php and
+          supervisord. Ignored on Upsun
+      REGISTRY:
+        required: false
+        type: string
+        default: "ghcr.io"
+        description: "Registry to log in to before pulling images whose refs start with it"
+      REGISTRY_USERNAME:
+        required: false
+        type: string
+        default: ""
+        description: "Username for REGISTRY; defaults to the actor, for ghcr.io"
+      SUBMODULES:
+        required: false
+        type: boolean
+        default: false
+      GITHUB_APP_CHECKOUT:
+        required: false
+        type: boolean
+        default: false
+        description: "Whether to use a GitHub App token for checking out the project repository and submodules"
+      DT_URL:
+        required: false
+        type: string
+        default: "https://dependency-track.pimcore-na.com"
+    secrets:
+      DT_API_KEY:
+        required: false
+        description: "Opt-in: when absent, the workflow does nothing"
+      REGISTRY_SECRET_USERNAME:
+        required: false
+        description: "Username for REGISTRY, for when it's kept as a secret (e.g. an Azure service principal ID); overrides REGISTRY_USERNAME"
+      REGISTRY_PASSWORD:
+        required: false
+        description: "Password for REGISTRY; defaults to the GitHub token, for ghcr.io"
+      GITHUB_APP_ID:
+        required: false
+      GITHUB_APP_PRIVATE_KEY:
+        required: false
+
+jobs:
+  enabled:
+    name: Check for Dependency-Track API key
+    runs-on: ubuntu-24.04
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - name: Check for Dependency-Track API key
+        id: check
+        env:
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+        run: echo "enabled=$([ -n "$DT_API_KEY" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    name: List applications
+    needs: enabled
+    if: needs.enabled.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      type: ${{ steps.applications.outputs.TYPE }}
+      applications: ${{ steps.applications.outputs.APPLICATIONS }}
+      lockfiles: ${{ steps.applications.outputs.LOCKFILES }}
+      base: ${{ steps.id.outputs.base }}
+      repo: ${{ steps.id.outputs.repo }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Checkout workflow repo (composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/shopware-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Checkout project
+        uses: ./reusable-workflow/.github/actions/checkout
+        with:
+          PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
+          PROJECT_REPOSITORY_REF: ${{ inputs.PROJECT_REPOSITORY_REF }}
+          SUBMODULES: ${{ inputs.SUBMODULES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+
+      - name: List applications
+        id: applications
+        uses: ./reusable-workflow/.github/actions/list-applications
+        with:
+          PROJECT_DIR: ${{ inputs.SHOPWARE_ROOT }}
+          IMAGES: ${{ inputs.IMAGES }}
+
+      - name: Compute DT base path
+        id: id
+        shell: bash
+        env:
+          REPO: ${{ inputs.PROJECT_REPOSITORY }}
+          CLIENT: ${{ inputs.CLIENT }}
+        run: |
+          echo "base=${CLIENT}/${REPO##*/}" >> "$GITHUB_OUTPUT"
+          echo "repo=${REPO##*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve deployed commit
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Created here so the parallel jobs below don't race to create the same folders
+      - name: Create the project's folders in DT
+        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
+        with:
+          DT_URL: ${{ inputs.DT_URL }}
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+          PROJECT_PATH: ${{ steps.id.outputs.base }}
+
+  lockfiles:
+    name: Lockfile SBOM (${{ matrix.lockfile.path }})
+    needs: prepare
+    if: needs.prepare.outputs.lockfiles != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: ${{ fromJSON(needs.prepare.outputs.lockfiles) }}
+    steps:
+      - name: Checkout workflow repo (composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/shopware-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Checkout project
+        uses: ./reusable-workflow/.github/actions/checkout
+        with:
+          PROJECT_REPOSITORY: ${{ inputs.PROJECT_REPOSITORY }}
+          PROJECT_REPOSITORY_REF: ${{ needs.prepare.outputs.sha }}
+          SUBMODULES: ${{ inputs.SUBMODULES }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_APP_CHECKOUT: ${{ inputs.GITHUB_APP_CHECKOUT }}
+          GITHUB_APP_ID: ${{ secrets.GITHUB_APP_ID }}
+          GITHUB_APP_PRIVATE_KEY: ${{ secrets.GITHUB_APP_PRIVATE_KEY }}
+
+      # Uploaded as an artifact, then merged into its application's SBOM by the upload job
+      - name: Generate lockfile SBOM
+        uses: ./reusable-workflow/.github/actions/generate-sbom
+        with:
+          NAME: lockfile-${{ matrix.lockfile.id }}
+          SCAN_TYPE: fs
+          SCAN_REF: ${{ matrix.lockfile.path }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
+
+  upload:
+    name: Upload ${{ matrix.app.name }} SBOM to DT
+    needs: [prepare, lockfiles]
+    # Runs when there were no lockfiles (lockfiles skipped), but not when one failed, since the SBOM would be incomplete
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.lockfiles.result) &&
+      needs.prepare.outputs.applications != '[]'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.prepare.outputs.applications) }}
+    steps:
+      - name: Checkout workflow repo (composite actions)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: TorqIT/shopware-github-actions-workflows
+          ref: ${{ job.workflow_sha }}
+          path: reusable-workflow
+          fetch-depth: 1
+
+      - name: Generate ${{ matrix.app.name }} image SBOM
+        id: image
+        if: matrix.app.image != ''
+        uses: ./reusable-workflow/.github/actions/pull-image-sbom
+        with:
+          NAME: ${{ matrix.app.name }}
+          REF: ${{ matrix.app.image }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
+          REGISTRY: ${{ inputs.REGISTRY }}
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_SECRET_USERNAME || inputs.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Merge ${{ matrix.app.name }} lockfile SBOMs
+        id: merge
+        if: matrix.app.image == '' || steps.image.outputs.DIGEST
+        uses: ./reusable-workflow/.github/actions/merge-sboms
+        with:
+          SBOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
+          APP: ${{ matrix.app.name }}
+          LOCKFILES: ${{ needs.prepare.outputs.lockfiles }}
+          ARTIFACT_SUFFIX: ${{ needs.prepare.outputs.sha }}
+
+      - name: Upload ${{ matrix.app.name }} SBOM to DT
+        if: steps.merge.outcome == 'success'
+        uses: ./reusable-workflow/.github/actions/upload-to-dependency-track
+        with:
+          DT_URL: ${{ inputs.DT_URL }}
+          DT_API_KEY: ${{ secrets.DT_API_KEY }}
+          PROJECT_PATH: ${{ needs.prepare.outputs.base }}/${{ needs.prepare.outputs.repo }}-${{ matrix.app.name }}
+          VERSION: ${{ inputs.ENVIRONMENT }}
+          BOM_PATH: sbom-${{ matrix.app.name }}.cdx.json
+          TAGS: "${{ inputs.CLIENT }},${{ needs.prepare.outputs.type }}"
+          PROPERTIES: |
+            commit-sha=${{ needs.prepare.outputs.sha }}
+            image=${{ matrix.app.image }}
+            image-digest=${{ steps.image.outputs.DIGEST }}
+            lockfiles=${{ steps.merge.outputs.LOCKFILE_PATHS }}
+            deploy-run-url=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

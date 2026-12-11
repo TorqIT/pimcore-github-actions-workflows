@@ -1,0 +1,70 @@
+name: "Check Packagist advisories"
+description: >-
+  Lists the Packagist security advisories that affect an application's Composer packages but that GitHub hasn't
+  reviewed into its global advisory database, Trivy's source of severities for Composer packages. Trivy either doesn't
+  have these advisories or has them from FriendsOfPHP with no severity, which the scan's severity filter leaves out.
+  Where Packagist has no severity, the maintainer's own is read from their GitHub repository advisory. Advisories with
+  no severity from either, advisories that Trivy reported, and those the project's Trivy ignore file lists by Packagist
+  (PKSA-…), CVE or GHSA ID, are left out.
+inputs:
+  SBOM_PATH:
+    required: true
+    description: "Path to the application's CycloneDX SBOM"
+  TRIVY_RESULTS_PATH:
+    required: false
+    default: ""
+    description: "Path to Trivy's JSON results for the same SBOM, so that advisories Trivy reported aren't listed twice"
+  TRIVYIGNORE_PATH:
+    required: false
+    default: ""
+    description: "Path to the project's Trivy ignore file, if it has one"
+  OUTPUT_FILE:
+    required: true
+    description: "Where to write the findings: a JSON array of {id, aliases, cve, package, installed, severity, fixed, title, link, repository}"
+  GITHUB_TOKEN:
+    required: false
+    default: ${{ github.token }}
+    description: "Token for reading maintainers' repository advisories from GitHub's API"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check for Composer packages
+      id: composer
+      shell: bash
+      env:
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+        OUTPUT_FILE: ${{ inputs.OUTPUT_FILE }}
+      run: |
+        count=$(jq '[.components[]? | .purl // "" | select(startswith("pkg:composer/"))] | length' "$SBOM_PATH")
+        echo "found=$([ "$count" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        if [ "$count" -eq 0 ]; then
+          echo "[]" > "$OUTPUT_FILE"
+        fi
+
+    - name: Set up PHP
+      if: steps.composer.outputs.found == 'true'
+      uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+      with:
+        php-version: latest
+        tools: composer
+        coverage: none
+
+    - name: Check Packagist for advisories missing from GitHub's database
+      if: steps.composer.outputs.found == 'true'
+      shell: bash
+      env:
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+        TRIVY_RESULTS_PATH: ${{ inputs.TRIVY_RESULTS_PATH }}
+        TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
+        OUTPUT_FILE: ${{ inputs.OUTPUT_FILE }}
+        COMPOSER_VENDOR_DIR: ${{ runner.temp }}/packagist-check/vendor
+        GITHUB_TOKEN: ${{ inputs.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/packagist-check"
+        composer require --working-dir="$RUNNER_TEMP/packagist-check" --no-interaction --no-progress --quiet \
+          "composer/semver:^3.4" "symfony/yaml:^7.3 || ^8.0"
+        [ -n "$TRIVY_RESULTS_PATH" ] && [ -f "$TRIVY_RESULTS_PATH" ] || TRIVY_RESULTS_PATH=-
+        [ -n "$TRIVYIGNORE_PATH" ] || TRIVYIGNORE_PATH=-
+        php "$GITHUB_ACTION_PATH/check.php" "$SBOM_PATH" "$TRIVY_RESULTS_PATH" "$TRIVYIGNORE_PATH" "$OUTPUT_FILE"

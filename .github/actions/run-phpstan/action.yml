@@ -47,8 +47,8 @@ runs:
         BUILD_TIME_ARGS: ${{ inputs.BUILD_TIME_ARGS }}
         BUILD_TIME_SECRETS: ${{ inputs.BUILD_TIME_SECRETS }}
         SHOPWARE_COMPOSER_TOKEN: ${{ inputs.SHOPWARE_COMPOSER_TOKEN }}
-        CACHE_TO: type=gha,mode=max
-        CACHE_FROM: type=gha
+        CACHE_TO: type=gha,scope=phpstan,mode=max
+        CACHE_FROM: type=gha,scope=phpstan
         PUSH: "false"
         LOAD: "true"
         TAGS: "phpstan:test"

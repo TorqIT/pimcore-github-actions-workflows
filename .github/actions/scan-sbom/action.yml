@@ -1,0 +1,174 @@
+name: "Scan SBOM"
+description: "Scans an application's SBOM with Trivy for fixable CRITICAL, HIGH and MEDIUM vulnerabilities, and checks Packagist for advisories on its Composer packages that Trivy can't rate (see the check-packagist-advisories action). Prints the results and uploads them as an artifact for the scan report. Fails on CRITICAL or HIGH, or MEDIUM in KEV or with EPSS > 10%"
+inputs:
+  NAME:
+    required: true
+    description: "The application's name, used in result file and artifact names (e.g. php, supervisord)"
+  SBOM_PATH:
+    required: true
+    description: "Path to the application's CycloneDX SBOM (see the merge-sboms action)"
+  ARTIFACT_SUFFIX:
+    required: true
+    description: "Suffix appended to the results artifact name, typically the ref slug"
+  SKIP_SCAN:
+    required: false
+    default: "false"
+    description: "When 'true' (e.g. the image build failed), skip Trivy but still record a 'skipped' outcome for the scan report"
+  TRIVYIGNORE_PATH:
+    required: false
+    default: ""
+    description: "Path to the Trivy ignore file, if the project has one"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Trivy vulnerability scanner on the SBOM
+      id: trivy-scan
+      if: inputs.SKIP_SCAN != 'true'
+      continue-on-error: true
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      with:
+        version: "v0.76.2"
+        scan-type: "sbom"
+        scan-ref: ${{ inputs.SBOM_PATH }}
+        format: "json"
+        output: "trivy-${{ inputs.NAME }}.json"
+        ignore-unfixed: true
+        vuln-type: "os,library"
+        scanners: "vuln"
+        severity: "CRITICAL,HIGH,MEDIUM"
+        trivyignores: ${{ inputs.TRIVYIGNORE_PATH }}
+        timeout: "15m"
+
+    - name: Print Trivy results to log
+      if: always()
+      shell: bash
+      env:
+        TRIVY_TABLE_MODE: detailed
+        RESULTS_FILE: trivy-${{ inputs.NAME }}.json
+      run: |
+        if [ -f "$RESULTS_FILE" ]; then
+          trivy convert --format table "$RESULTS_FILE" || cat "$RESULTS_FILE"
+        fi
+
+    - name: Collect Trivy findings
+      if: steps.trivy-scan.outcome == 'success'
+      shell: bash
+      env:
+        RESULTS_FILE: trivy-${{ inputs.NAME }}.json
+        FINDINGS_FILE: trivy-${{ inputs.NAME }}-findings.json
+      run: |
+        jq '[.Results[]?.Vulnerabilities[]? | {id: .VulnerabilityID, severity: .Severity}]' "$RESULTS_FILE" > "$FINDINGS_FILE"
+
+    # Scanning an SBOM loses which packages each lockfile requires directly, which the report needs to suggest a fix
+    - name: Mark direct dependencies
+      if: steps.trivy-scan.outcome == 'success'
+      shell: bash
+      env:
+        RESULTS_FILE: trivy-${{ inputs.NAME }}.json
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+      run: |
+        jq --slurpfile sbom "$SBOM_PATH" '
+          ($sbom[0].components // [] | map(select(.type == "application") | {key: .["bom-ref"], value: .name}) | from_entries) as $lockfiles |
+          (reduce ($sbom[0].dependencies // [] | .[] | select($lockfiles[.ref])) as $dep ({}; .[$lockfiles[$dep.ref]] += $dep.dependsOn)) as $direct |
+          .Results |= (if . then map(.Target as $target | if .Vulnerabilities then
+            .Vulnerabilities |= map(. + {Direct: (.PkgIdentifier.BOMRef | IN(($direct[$target] // [])[]))})
+          else . end) else . end)
+        ' "$RESULTS_FILE" > "$RESULTS_FILE.marked"
+        mv "$RESULTS_FILE.marked" "$RESULTS_FILE"
+
+    - name: Assess vulnerabilities
+      id: assess
+      if: steps.trivy-scan.outcome == 'success'
+      uses: ./reusable-workflow/.github/actions/assess-vulnerabilities
+      with:
+        FINDINGS_FILE: trivy-${{ inputs.NAME }}-findings.json
+        OUTPUT_FILE: trivy-${{ inputs.NAME }}-assessment.json
+
+    # An outage at Packagist shouldn't fail every build, so this one only warns if it can't run
+    - name: Check Packagist for advisories GitHub hasn't reviewed
+      id: packagist
+      if: steps.trivy-scan.outcome == 'success'
+      continue-on-error: true
+      uses: ./reusable-workflow/.github/actions/check-packagist-advisories
+      with:
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+        TRIVY_RESULTS_PATH: trivy-${{ inputs.NAME }}.json
+        TRIVYIGNORE_PATH: ${{ inputs.TRIVYIGNORE_PATH }}
+        OUTPUT_FILE: packagist-${{ inputs.NAME }}.json
+
+    # Only CVE aliases are passed on: these advisories' GHSA IDs aren't in GitHub's database, so they can't be resolved
+    - name: Prepare Packagist findings for assessment
+      if: steps.packagist.outcome == 'success'
+      shell: bash
+      env:
+        PACKAGIST_FILE: packagist-${{ inputs.NAME }}.json
+        FINDINGS_FILE: packagist-${{ inputs.NAME }}-findings.json
+      run: |
+        jq 'map({id, severity, aliases: [.cve // empty]})' "$PACKAGIST_FILE" > "$FINDINGS_FILE"
+
+    - name: Assess Packagist advisories
+      id: assess-packagist
+      if: steps.packagist.outcome == 'success'
+      uses: ./reusable-workflow/.github/actions/assess-vulnerabilities
+      with:
+        FINDINGS_FILE: packagist-${{ inputs.NAME }}-findings.json
+        OUTPUT_FILE: packagist-${{ inputs.NAME }}-assessment.json
+
+    - name: Warn that Packagist couldn't be checked
+      if: steps.packagist.outcome == 'failure'
+      shell: bash
+      run: echo "::warning::Couldn't check Packagist for advisories that Trivy can't rate; only Trivy's results apply to this run"
+
+    # Trivy doesn't report abandoned packages
+    - name: Find abandoned Composer packages
+      if: inputs.SKIP_SCAN != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        SBOM_PATH: ${{ inputs.SBOM_PATH }}
+        ABANDONED_FILE: trivy-${{ inputs.NAME }}-abandoned.json
+      run: |
+        set -euo pipefail
+        jq -r '[.components[]? | .purl // empty | select(startswith("pkg:composer/")) | ltrimstr("pkg:composer/") | sub("@.*$"; "")] | unique | .[]' "$SBOM_PATH" |
+          xargs -r -P 8 -I {} sh -c '
+            curl -fsS --retry 2 "https://repo.packagist.org/p2/$1.json" 2>/dev/null |
+              jq -c --arg name "$1" "(.packages[\$name][0].abandoned // false) as \$a | select(\$a != false) |
+                {name: \$name, replacement: (if \$a == true then null else \$a end)}" || true
+          ' _ {} |
+          jq -s 'sort_by(.name)' > "$ABANDONED_FILE"
+        jq -r '.[] | "\(.name) is abandoned\(if .replacement then "; use \(.replacement) instead" else "" end)"' "$ABANDONED_FILE"
+
+    - name: Record Trivy outcome
+      id: outcome
+      if: always()
+      shell: bash
+      env:
+        OUTCOME: ${{ (steps.assess-packagist.outputs.OUTCOME == 'failure' && 'failure') || steps.assess.outputs.OUTCOME || (steps.trivy-scan.outcome == 'success' && 'failure') || steps.trivy-scan.outcome }}
+        STATUS_FILE: trivy-${{ inputs.NAME }}-status.txt
+      run: |
+        echo "$OUTCOME" > "$STATUS_FILE"
+        echo "OUTCOME=$OUTCOME" >> "$GITHUB_OUTPUT"
+
+    - name: Upload Trivy results artifact
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: trivy-results-${{ inputs.NAME }}-${{ inputs.ARTIFACT_SUFFIX }}
+        path: |
+          trivy-${{ inputs.NAME }}.json
+          trivy-${{ inputs.NAME }}-assessment.json
+          trivy-${{ inputs.NAME }}-status.txt
+          trivy-${{ inputs.NAME }}-abandoned.json
+          packagist-${{ inputs.NAME }}.json
+          packagist-${{ inputs.NAME }}-assessment.json
+        if-no-files-found: ignore
+
+    - name: Fail if vulnerabilities were found that fail CI
+      if: steps.outcome.outputs.OUTCOME == 'failure'
+      shell: bash
+      env:
+        NAME: ${{ inputs.NAME }}
+      run: |
+        echo "Trivy or Packagist found vulnerabilities in $NAME that fail CI (CRITICAL, HIGH, or MEDIUM in KEV or with EPSS > 10%), or Trivy could not scan it"
+        exit 1

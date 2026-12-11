@@ -1,0 +1,48 @@
+name: "Find lockfiles"
+description: >-
+  Lists a project's npm lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml), plus its root composer.lock when
+  asked.
+inputs:
+  PROJECT_DIR:
+    required: false
+    default: "."
+    description: "Directory to search"
+  INCLUDE_COMPOSER:
+    required: false
+    default: "true"
+    description: "Whether to include the root composer.lock. Leave it out when an image SBOM already covers the Composer packages"
+outputs:
+  LOCKFILES:
+    description: "JSON array of {path, folder, id}: path relative to the workspace, folder relative to PROJECT_DIR, and an id unique to the lockfile for naming artifacts"
+    value: ${{ steps.find.outputs.lockfiles }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: find
+      shell: bash
+      env:
+        PROJECT_DIR: ${{ inputs.PROJECT_DIR }}
+        INCLUDE_COMPOSER: ${{ inputs.INCLUDE_COMPOSER }}
+      run: |
+        set -euo pipefail
+        cd "$PROJECT_DIR"
+
+        lockfiles=$(
+          {
+            find . \( -name node_modules -o -name vendor -o -name .git -o -name reusable-workflow \) -prune -o \
+              -type f \( -name package-lock.json -o -name yarn.lock -o -name pnpm-lock.yaml \) -print
+            if [ "$INCLUDE_COMPOSER" = true ] && [ -f composer.lock ]; then
+              echo ./composer.lock
+            fi
+          } | sort | while read -r file; do
+            jq -nc \
+              --arg path "$(realpath --relative-to="$GITHUB_WORKSPACE" "$file")" \
+              --arg folder "$(dirname "${file#./}")" \
+              --arg id "$(printf %s "${file#./}" | tr -c 'A-Za-z0-9._-' '-')" \
+              '{path: $path, folder: $folder, id: $id}'
+          done | jq -sc .
+        )
+
+        jq -r '.[].path' <<< "$lockfiles"
+        echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
