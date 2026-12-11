@@ -648,7 +648,7 @@ jobs:
     name: Sync deployed applications to Dependency-Track
     needs: [build-and-push-images, deploy-php-container-app-revision, deploy-supervisord-container-app-revision]
     if: inputs.DEPENDENCY_TRACK_CLIENT != ''
-    uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/workflow-dependency-track.yml@v7
+    uses: ./.github/workflows/workflow-dependency-track.yml
     permissions:
       contents: read
     with:

@@ -263,7 +263,7 @@ jobs:
     needs: shutdown-target-container-apps
     permissions:
       contents: read
-    uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/job-azure-storage-sync.yml@v7
+    uses: ./.github/workflows/job-azure-storage-sync.yml
     with:
       RUNNER: ${{ inputs.RUNNER }}
       SOURCE_STORAGE_ACCOUNT: ${{ inputs.SOURCE_STORAGE_ACCOUNT }}
@@ -286,7 +286,7 @@ jobs:
     needs: shutdown-target-container-apps
     permissions:
       contents: read
-    uses: TorqIT/pimcore-github-actions-workflows/.github/workflows/job-mysql-sync.yml@v7
+    uses: ./.github/workflows/job-mysql-sync.yml
     with:
       RUNNER: ${{ inputs.RUNNER }}
       SOURCE_HOST: ${{ inputs.SOURCE_MYSQL_HOST }}
