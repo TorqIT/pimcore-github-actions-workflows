@@ -98,7 +98,7 @@ function ignoreEntries(string $path): array
 
     $today = gmdate('Y-m-d');
     $entries = [];
-    foreach (Yaml::parseFile($path)['vulnerabilities'] ?? [] as $entry) {
+    foreach (Yaml::parse(withoutCommonIndent(file_get_contents($path)))['vulnerabilities'] ?? [] as $entry) {
         $expiry = $entry['expired_at'] ?? null;
         if ($expiry !== null && (is_int($expiry) ? gmdate('Y-m-d', $expiry) : (string) $expiry) < $today) {
             continue;
@@ -107,6 +107,22 @@ function ignoreEntries(string $path): array
     }
 
     return $entries;
+}
+
+/**
+ * Trivy accepts a YAML document whose lines are all indented, but Symfony YAML rejects an indented first line,
+ * so the indent every line shares is removed before parsing.
+ */
+function withoutCommonIndent(string $yaml): string
+{
+    $lines = preg_split('/\R/', $yaml);
+    $indents = array_map(
+        fn (string $line): int => strlen($line) - strlen(ltrim($line, ' ')),
+        array_filter($lines, fn (string $line): bool => trim($line) !== ''),
+    );
+    $common = $indents === [] ? 0 : min($indents);
+
+    return implode("\n", array_map(fn (string $line): string => substr($line, $common), $lines));
 }
 
 /** @return array<string, list<array>> */
