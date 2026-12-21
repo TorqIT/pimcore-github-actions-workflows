@@ -296,7 +296,7 @@ jobs:
 
     steps:
       - name: Create token from GitHub App
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         if: ${{ inputs.GITHUB_APP_CHECKOUT }}
         id: create_token
         with:
@@ -465,7 +465,7 @@ jobs:
 
       - name: Extract external volume names
         id: extract-volumes
-        uses: mikefarah/yq@f2944b823f84906a127dbd29e4c2a3e60c4e550e # v4.54.3
+        uses: mikefarah/yq@c445872bc57a912fb752f753abb620fd249f8f09 # v4.55.1
         with:
           cmd: >
             yq e -o=json '.volumes // {} | to_entries |
@@ -474,7 +474,7 @@ jobs:
 
       - name: Extract external network names
         id: extract-networks
-        uses: mikefarah/yq@f2944b823f84906a127dbd29e4c2a3e60c4e550e # v4.54.3
+        uses: mikefarah/yq@c445872bc57a912fb752f753abb620fd249f8f09 # v4.55.1
         with:
           cmd: >
             yq e -o=json '.networks // {} | to_entries |
